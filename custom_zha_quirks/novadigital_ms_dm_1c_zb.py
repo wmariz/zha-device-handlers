@@ -81,6 +81,15 @@ async def _mcu_keepalive(cluster: "NovaDigitalDimmerManufCluster") -> None:
     falhas = 0
     while True:
         await asyncio.sleep(QUERY_INTERVAL)
+        # Stop if this device object is stale: ZHA rebuilds the device objects when it
+        # restarts its controller, and the old object's loop must not keep running.
+        try:
+            atual = dev.application.devices.get(dev.ieee)
+        except Exception:  # noqa: BLE001
+            atual = None
+        if atual is not dev:
+            cluster.debug("Periodic queries stopped: stale device object")
+            return
         # 1) Basic cluster read (manufacturer name, attr 4): answered by the Zigbee chip. This is
         #    the read that brought the module back on 17/11 (user asked for it, 28/11).
         try:
@@ -88,6 +97,8 @@ async def _mcu_keepalive(cluster: "NovaDigitalDimmerManufCluster") -> None:
             await basic.read_attributes(["manufacturer"], allow_cache=False)
             cluster.debug("Basic read answered")
         except Exception as exc:  # noqa: BLE001 - timeouts must not end the loop
+            if "not running" in str(exc):  # controller of this object is gone: stale
+                return
             cluster.warning("Basic read (manufacturer) not answered: %r", exc)
         # 2) Tuya data query: answered by the MCU (reports all datapoints).
         inicio = time.monotonic()
