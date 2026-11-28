@@ -18,14 +18,16 @@ The "NM" (no manufacturer code) variants are used, as for other recent Tuya
 dimmers whose firmware rejects frames carrying a manufacturer code.
 """
 
-from typing import Final
+import asyncio
+import time
+from typing import Any, Final
 
 from zigpy.profiles import zha
 import zigpy.types as t
 from zigpy.zcl.foundation import ZCLAttributeDef
 
 from zhaquirks.builder import QuirkBuilder
-from zhaquirks.tuya import TuyaCommand, TuyaDatapointData
+from zhaquirks.tuya import TUYA_QUERY_DATA, TuyaCommand, TuyaDatapointData
 from zhaquirks.tuya.mcu import (
     DPToAttributeMapping,
     TuyaClusterData,
@@ -59,6 +61,53 @@ def _dp_to_pct(x):
 def _pct_to_dp(x):
     """1-100 % -> device 10-1000."""
     return max(10, min(1000, int(x) * 10))
+
+
+# Periodic queries (Arthouse, 2026-11-28). The module sometimes hangs while idle (17/11,
+# 25/11, 27/11: off for hours, no command before it, only a power cycle brings it back).
+# Every QUERY_INTERVAL s the quirk (a) reads the Basic manufacturer name (Zigbee chip) and
+# (b) sends a Tuya data query (0x03; the MCU answers by reporting all its datapoints).
+# Goals: (1) keep the Zigbee chip and the MCU<->Zigbee link
+# active, in case the hang comes from long idleness; (2) log the exact time the MCU stops
+# answering ("MCU did not answer"), to investigate the hangs. State lives on the zigpy
+# device object (custom-quirk modules can be imported twice, so no module/cluster state).
+QUERY_INTERVAL = 300
+QUERY_REPLY_WAIT = 20
+
+
+async def _mcu_keepalive(cluster: "NovaDigitalDimmerManufCluster") -> None:
+    """Query the MCU every QUERY_INTERVAL s and log when it stops answering."""
+    dev = cluster.endpoint.device
+    falhas = 0
+    while True:
+        await asyncio.sleep(QUERY_INTERVAL)
+        # 1) Basic cluster read (manufacturer name, attr 4): answered by the Zigbee chip. This is
+        #    the read that brought the module back on 17/11 (user asked for it, 28/11).
+        try:
+            basic = dev.endpoints[1].basic
+            await basic.read_attributes(["manufacturer"], allow_cache=False)
+            cluster.debug("Basic read answered")
+        except Exception as exc:  # noqa: BLE001 - timeouts must not end the loop
+            cluster.warning("Basic read (manufacturer) not answered: %r", exc)
+        # 2) Tuya data query: answered by the MCU (reports all datapoints).
+        inicio = time.monotonic()
+        try:
+            await cluster.command(TUYA_QUERY_DATA, expect_reply=False)
+        except Exception as exc:  # noqa: BLE001 - radio errors must not end the loop
+            cluster.warning("MCU query not sent: %r", exc)
+            continue
+        await asyncio.sleep(QUERY_REPLY_WAIT)
+        if getattr(dev, "_arthouse_mcu_last_report", 0.0) >= inicio:
+            if falhas:
+                cluster.warning("MCU answering again after %d missed queries", falhas)
+            falhas = 0
+            cluster.debug("MCU answered the periodic query")
+        else:
+            falhas += 1
+            cluster.warning(
+                "MCU did not answer the periodic query (%d in a row); the module may be hung",
+                falhas,
+            )
 
 
 class NovaDigitalDimmerLevelControl(TuyaInWallLevelControlNM):
@@ -124,6 +173,34 @@ class NovaDigitalDimmerManufCluster(TuyaLevelControlManufCluster):
     data_point_handlers.update(
         {2: "_dp_2_level_update", 5: "_dp_2_attr_update", 14: "_dp_2_attr_update"}
     )
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        """Start the periodic MCU query once per device."""
+        super().__init__(*args, **kwargs)
+        dev = self.endpoint.device
+        tarefa = getattr(dev, "_arthouse_mcu_keepalive", None)
+        if tarefa is not None and not tarefa.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:  # built outside an event loop (tests, tooling)
+            return
+        dev._arthouse_mcu_keepalive = loop.create_task(_mcu_keepalive(self))
+
+    def handle_get_data(self, command: TuyaCommand) -> Any:
+        """Note the time of every MCU report (used by the periodic query)."""
+        self.endpoint.device._arthouse_mcu_last_report = time.monotonic()
+        return super().handle_get_data(command)
+
+    def handle_set_data_response(self, command: TuyaCommand) -> Any:
+        """Note the time of every set_data response."""
+        self.endpoint.device._arthouse_mcu_last_report = time.monotonic()
+        return super().handle_set_data_response(command)
+
+    def handle_active_status_report(self, command: TuyaCommand) -> Any:
+        """Note the time of every active status report."""
+        self.endpoint.device._arthouse_mcu_last_report = time.monotonic()
+        return super().handle_active_status_report(command)
 
     def _dp_range(self) -> tuple[int, int]:
         """Current [min, max] brightness in device units (10-1000)."""
