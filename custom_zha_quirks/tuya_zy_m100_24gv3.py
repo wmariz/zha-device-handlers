@@ -23,9 +23,19 @@ the zigpy database with the attribute cache). When the device reports a
 different value, the report is dropped and the desired value is written back.
 At most MAX_RETRIES rewrites per attribute in RETRY_WINDOW seconds; after
 that the device value is accepted so a real mismatch stays visible.
+
+Presence watchdog (2026-11-30): the device reports DP 1 only when it changes, so
+a lost "none" report leaves HA showing presence until the next change (kitchen
+radar, 30/11: "move" from 00:59:55 to 09:26:53 with nobody there). While DP 1 is
+presence or move, the MCU cluster sends a Tuya data query (0x03) after a random
+60-120 s, and again after each further random interval while it stays occupied.
+The device answers with its current DPs, so a lost "none" is corrected within
+~2 min. Real presence simply gets confirmed. The random interval keeps several
+radars from querying at the same time.
 """
 
 import asyncio
+import random
 import time
 
 import zigpy.types as t
@@ -41,7 +51,7 @@ from zhaquirks.builder import (
     UnitOfLength,
     UnitOfTime,
 )
-from zhaquirks.tuya import TUYA_CLUSTER_ID
+from zhaquirks.tuya import TUYA_CLUSTER_ID, TUYA_QUERY_DATA
 from zhaquirks.tuya.builder import TuyaQuirkBuilder
 from zhaquirks.tuya.mcu import DPToAttributeMapping, TuyaMCUCluster
 from zhaquirks.tuya.tuya_motion import TuyaOccupancySensing
@@ -68,6 +78,33 @@ GUARDED = {
 DESIRED = {name: (f"desired_{name}", 0xEE00 + dp) for name, dp in GUARDED.items()}
 MAX_RETRIES = 3
 RETRY_WINDOW = 120  # s
+# Presence watchdog: random interval between data queries while occupied.
+WATCHDOG_MIN = 60  # s
+WATCHDOG_MAX = 120  # s
+
+
+async def _presence_watchdog(cluster: "SettingsMemoryMCUCluster") -> None:
+    """While DP 1 says presence/move, query the MCU every random 60-120 s."""
+    dev = cluster.endpoint.device
+    while True:
+        await asyncio.sleep(random.uniform(WATCHDOG_MIN, WATCHDOG_MAX))
+        # Stop if this device object is stale (ZHA rebuilt its device objects).
+        try:
+            atual = dev.application.devices.get(dev.ieee)
+        except Exception:  # noqa: BLE001
+            atual = None
+        if atual is not dev:
+            return
+        state = cluster.get("presence_state")
+        if state is None or int(state) == 0:
+            return  # vacant: nothing to confirm
+        try:
+            await cluster.command(TUYA_QUERY_DATA, expect_reply=False)
+            cluster.debug("Presence watchdog: data query sent (state %s)", state)
+        except Exception as exc:  # noqa: BLE001 - radio errors must not end the loop
+            if "not running" in str(exc):
+                return
+            cluster.warning("Presence watchdog: data query not sent: %r", exc)
 
 
 class SettingsMemoryMCUCluster(TuyaMCUCluster):
@@ -95,6 +132,8 @@ class SettingsMemoryMCUCluster(TuyaMCUCluster):
 
     def update_attribute(self, attr_name, value):
         """Device report: drop and rewrite a guarded value that differs from the desired one."""
+        if attr_name == "presence_state" and value is not None and int(value) != 0:
+            self._start_presence_watchdog()
         if attr_name in GUARDED and value is not None:
             desired_name = DESIRED[attr_name][0]
             desired = self.get(desired_name)
@@ -123,6 +162,18 @@ class SettingsMemoryMCUCluster(TuyaMCUCluster):
                     attr_name, value, desired, MAX_RETRIES,
                 )
         return super().update_attribute(attr_name, value)
+
+    def _start_presence_watchdog(self) -> None:
+        """Start the presence watchdog for this device if it is not running."""
+        dev = self.endpoint.device
+        tarefa = getattr(dev, "_radar_presence_watchdog", None)
+        if tarefa is not None and not tarefa.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:  # built outside an event loop (tests, tooling)
+            return
+        dev._radar_presence_watchdog = loop.create_task(_presence_watchdog(self))
 
     async def _rewrite(self, attr_name, desired):
         try:
