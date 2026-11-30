@@ -122,6 +122,16 @@ C4_PROVISION_DELAY = 0.05  # seconds
 C4_ATTR_DIM_LEVEL = 0x0000
 C4_ATTR_MODEL     = 0x0007
 C4_ATTR_FIRMWARE  = 0x0004
+# Mesh settings the Control4 controller (HC1000 zserver2 'SSCP') keeps in every node,
+# reverse-engineered 2026-11-30. The node stores the channel it expects the mesh on;
+# after a channel change it must be rewritten, or the node goes back to the old one.
+C4_ATTR_ANNOUNCE_WINDOW = 0x0001   # uint16, nodes report 10
+C4_ATTR_MTORR_PERIOD    = 0x0002   # uint16, HC1000 zsvr.conf mtorr_refresh_period_ 300
+C4_ATTR_CHANNEL         = 0x000C   # uint8, Zigbee channel the node expects
+C4_DEFAULT_ANNOUNCE_WINDOW = 10
+C4_DEFAULT_MTORR_PERIOD    = 300
+C4_CHANNEL_CHECK_INTERVAL  = 6 * 3600   # s between proactive reads of 0x000C per node
+C4_CHANNEL_WRITE_MIN       = 600        # s between rewrites of 0x000C per node
 
 # ---------------------------------------------------------------------------
 # C4 endpoint interview defaults (injected instead of Simple_Desc_req)
@@ -474,6 +484,124 @@ async def _c4_send_controller_identity(
         _LOGGER.debug("C4 identity (%s): sent successfully", source)
     except Exception as e:
         _LOGGER.error("C4 identity (%s): failed — %s", source, e)
+
+
+def c4_network_channel(device) -> int | None:
+    """Current Zigbee channel of the network the coordinator runs."""
+    try:
+        return int(device.application.state.network_info.channel)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+async def _c4_send_config_zcl(device, data: bytes, what: str) -> None:
+    """Send a raw ZCL frame on the C4 config channel (profile 0xC25D, EP 2 to 2)."""
+    try:
+        await device.request(
+            profile=C4_PROFILE_NETWORK, cluster=C4_CLUSTER_ID,
+            src_ep=2, dst_ep=2,
+            sequence=data[1], data=data, expect_reply=False,
+        )
+        _LOGGER.debug("C4 %s sent to %s: %s", what, device.ieee, data.hex())
+    except Exception as e:  # noqa: BLE001
+        _LOGGER.warning("C4 %s to %s failed: %s", what, device.ieee, e)
+
+
+async def c4_read_channel(device) -> None:
+    """Ask the node for the channel it has stored (answer: cmd 0x01, attr 0x000C)."""
+    tsn = device.get_sequence() & 0xFF
+    data = struct.pack("<BBBH", 0x00, tsn, 0x00, C4_ATTR_CHANNEL)
+    await _c4_send_config_zcl(device, data, "channel read")
+
+
+async def c4_write_channel(device, channel: int) -> None:
+    """Store `channel` in the node (ZCL Write Attributes 0x000C uint8), like SSCP."""
+    tsn = device.get_sequence() & 0xFF
+    data = struct.pack("<BBBHBB", 0x00, tsn, 0x02, C4_ATTR_CHANNEL, 0x20, channel & 0xFF)
+    await _c4_send_config_zcl(device, data, f"channel write ({channel})")
+
+
+def c4_channel_check(device, stored: int | None = None) -> None:
+    """Keep the node's stored channel (attr 0x000C) equal to the network channel.
+
+    stored=None: called on any config message; reads 0x000C at most every
+    C4_CHANNEL_CHECK_INTERVAL. stored=<n>: the node reported/answered its
+    channel; rewrite it (at most every C4_CHANNEL_WRITE_MIN) if it differs.
+    State lives on the device object (quirk modules can be imported twice).
+    """
+    channel = c4_network_channel(device)
+    if channel is None:
+        return
+    now = time.monotonic()
+    if stored is None:
+        last = getattr(device, "_c4_channel_checked", None)
+        if last is None or now - last >= C4_CHANNEL_CHECK_INTERVAL:
+            device._c4_channel_checked = now
+            c4_spawn(c4_read_channel(device))
+        return
+    device._c4_channel_checked = now
+    device._c4_channel_stored = int(stored)
+    if int(stored) == channel:
+        return
+    last_write = getattr(device, "_c4_channel_written", None)
+    if last_write is not None and now - last_write < C4_CHANNEL_WRITE_MIN:
+        return
+    device._c4_channel_written = now
+    # Re-read on the next config message after a minute, to confirm the write.
+    device._c4_channel_checked = now - C4_CHANNEL_CHECK_INTERVAL + 60
+    _LOGGER.warning(
+        "C4 %s has channel %s stored but the network is on %s: rewriting it",
+        device.ieee, stored, channel,
+    )
+    c4_spawn(c4_write_channel(device, channel))
+
+
+async def c4_send_read_response(device, zcl_seq: int, requested: list) -> None:
+    """Answer a node's Read Attributes with exactly the attributes it asked for.
+
+    Identity (0x0008/9/A) as in _c4_send_controller_identity, the mesh settings
+    the HC1000 answers with SSCP (0x0001, 0x0002, 0x000C), and
+    UNSUPPORTED_ATTRIBUTE for anything else.
+    """
+    try:
+        coordinator_ieee = device.application.state.node_info.ieee
+    except AttributeError:
+        coordinator_ieee = getattr(device.application, "ieee", None)
+    channel = c4_network_channel(device)
+    body = b""
+    for attr in requested:
+        rec = struct.pack("<H", attr)
+        if attr == 0x0008:
+            rec += struct.pack("<BBH", 0x00, 0x21, 0x0000)
+        elif attr == 0x0009 and coordinator_ieee is not None:
+            rec += struct.pack("<BB", 0x00, 0xF0) + coordinator_ieee.serialize()
+        elif attr == 0x000A:
+            rec += struct.pack("<BBB", 0x00, 0x20, 0x02)
+        elif attr == C4_ATTR_CHANNEL and channel is not None:
+            rec += struct.pack("<BBB", 0x00, 0x20, channel)
+        elif attr == C4_ATTR_ANNOUNCE_WINDOW:
+            rec += struct.pack("<BBH", 0x00, 0x21, C4_DEFAULT_ANNOUNCE_WINDOW)
+        elif attr == C4_ATTR_MTORR_PERIOD:
+            rec += struct.pack("<BBH", 0x00, 0x21, C4_DEFAULT_MTORR_PERIOD)
+        else:
+            rec += struct.pack("<B", 0x86)  # UNSUPPORTED_ATTRIBUTE
+        body += rec
+    data = struct.pack("<BBB", 0x08, zcl_seq & 0xFF, 0x01) + body
+    await _c4_send_config_zcl(device, data, f"read response {[hex(a) for a in requested]}")
+
+
+def _c4_requested_attrs(args) -> list | None:
+    """Attribute ids of a Read Attributes request (parsed schema or raw bytes)."""
+    try:
+        if isinstance(args, (bytes, bytearray)):
+            raw = bytes(args)
+            return [struct.unpack_from("<H", raw, i)[0] for i in range(0, len(raw) - 1, 2)]
+        ids = getattr(args, "attribute_ids", None)
+        if ids is None and isinstance(args, (list, tuple)) and args:
+            ids = args[0]
+        return [int(a) for a in ids] if ids is not None else None
+    except Exception:  # noqa: BLE001
+        return None
 
 
 async def _send_many_to_one_route_request(app) -> bool:
@@ -830,6 +958,10 @@ class C4ConfigCluster(CustomCluster):
         elif attrid == C4_ATTR_FIRMWARE and isinstance(value, str):
             _LOGGER.info("C4 firmware: %s", value)
 
+        elif attrid == C4_ATTR_CHANNEL and value is not None:
+            _LOGGER.debug("C4 config: stored channel 0x000C = %s", value)
+            c4_channel_check(self.endpoint.device, int(value))
+
         elif attrid == C4_ATTR_DIM_LEVEL:
             # NOT the dim level. Every C4 device sends 0x0000 = 2 in these
             # periodic status/announce reports, whether its load is on or
@@ -888,20 +1020,29 @@ class C4ConfigCluster(CustomCluster):
             raw_body.hex() if isinstance(raw_body, (bytes, bytearray)) else repr(args),
         )
 
-        # cmd 0x00: Read Attributes — device polling for controller identity
+        # Keep the node's stored channel in sync (read at most every few hours).
+        c4_channel_check(self.endpoint.device)
+
+        # cmd 0x00: Read Attributes. The node asks for the controller identity
+        # or for the mesh settings (channel etc.): answer exactly what was asked.
+        # The old identity-only reply is kept when the request can't be parsed.
         if hdr.command_id == 0x00:
+            requested = _c4_requested_attrs(raw_body if raw_body is not None else args)
             _LOGGER.debug(
-                "C4 config: Read Attributes on ep %s tsn=0x%02x — "
-                "sending controller identity",
+                "C4 config: Read Attributes on ep %s tsn=0x%02x attrs=%s",
                 self.endpoint.endpoint_id, hdr.tsn,
+                [hex(a) for a in requested] if requested else requested,
             )
-            c4_spawn(
-                _c4_send_controller_identity(
-                    self.endpoint.device,
-                    source="read_attr_response",
-                    zcl_seq=hdr.tsn,
+            if requested and not set(requested) <= {0x0008, 0x0009, 0x000A}:
+                c4_spawn(c4_send_read_response(self.endpoint.device, hdr.tsn, requested))
+            else:
+                c4_spawn(
+                    _c4_send_controller_identity(
+                        self.endpoint.device,
+                        source="read_attr_response",
+                        zcl_seq=hdr.tsn,
+                    )
                 )
-            )
             return
 
         # cmd 0x01: Read Attributes Response — pass to super() so
@@ -914,6 +1055,10 @@ class C4ConfigCluster(CustomCluster):
                     self.endpoint.endpoint_id,
                 )
                 return
+            # Answers to our own raw reads (no zigpy future waits for them).
+            for rec in getattr(args, "status_records", None) or []:
+                if rec.status == ZCLStatus.SUCCESS and rec.attrid == C4_ATTR_CHANNEL:
+                    self._update_attribute(rec.attrid, rec.value.value)
             return super().handle_message(hdr, args)
 
         # cmd 0x0A: Report Attributes — parse and cache.
