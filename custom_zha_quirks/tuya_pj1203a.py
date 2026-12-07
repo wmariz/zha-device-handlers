@@ -162,6 +162,32 @@ for canal, dp_pot, dp_cor, dp_fp, dp_fluxo, dp_ent, dp_sai in (
             translation_key="update_frequency",
             fallback_name="Intervalo de leitura",
     )
-    .skip_configuration()
-    .add_to_registry()
 )
+
+# Calibration coefficients (vendor DP table quoted in Koenkk/zigbee2mqtt#18419;
+# x1000, 1000 = no correction; shown in the Tuya app as voltage_calibration,
+# freq_calibration, current_a_calibration...). Not in zigbee-herdsman-converters.
+# Energy coefficients (119/125 fwd, 127/128 rev) are left out on purpose: they
+# rescale the cumulative totals (big jumps in the energy statistics).
+for dp, attr, nome in (
+    (116, "voltage_coef", "Calibração da tensão"),
+    (122, "frequency_coef", "Calibração da frequência"),
+    (117, "current_a_coef", "Calibração da corrente A"),
+    (118, "power_a_coef", "Calibração da potência A"),
+    (123, "current_b_coef", "Calibração da corrente B"),
+    (124, "power_b_coef", "Calibração da potência B"),
+):
+    builder = builder.tuya_number(
+        dp_id=dp,
+        type=t.uint32_t,
+        attribute_name=attr,
+        min_value=0.5,
+        max_value=2.0,
+        step=0.001,
+        multiplier=0.001,
+        mode="box",
+        translation_key=attr,
+        fallback_name=nome,
+    )
+
+builder.skip_configuration().add_to_registry()
