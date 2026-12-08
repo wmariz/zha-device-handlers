@@ -3,7 +3,7 @@
 Rebuilds zhaquirks.tuya.ts011f_plug.Plug_v3_NoGP as a v2 quirk (same Tuya
 clusters, same exposed feature, so child lock / backlight / power-on state keep
 their entities) and adds a "Fator de correção" number (0.500-1.500) that scales
-the reported active power and RMS current. The factor is a local setting: it
+the reported active power. The factor is a local setting: it
 lives only in the attribute cache and is never sent to the plug.
 
 The plugs report manufacturer "AOYAN", so matching on (manufacturer, model)
@@ -16,7 +16,11 @@ PJ-1103C no-break meter (both agreed within 1 %) with the CoreXY bed heater at
 the phase meter (1298 W vs 1330 W): the error is per unit, so every other plug
 starts at 1.000 and is adjusted in the UI.
 
-The energy counter (Metering summation) is NOT scaled: rescaling a cumulative
+Current is NOT scaled: with a ~2 kW hair dryer the abajur plug read
+2127 W but 15.96 A x 126 V = 2011 VA, close to the phase meter's 1975 W, so
+the current reading is right and only the power is off.
+
+The energy counter (Metering summation) is NOT scaled either: rescaling a cumulative
 total makes HA see a decrease and treat it as a meter reset.
 """
 
@@ -48,12 +52,11 @@ _PADRAO = {
 }
 _ESCALADOS = {
     ElectricalMeasurement.AttributeDefs.active_power.id,
-    ElectricalMeasurement.AttributeDefs.rms_current.id,
 }
 
 
 class CalibratedElectricalMeasurement(TuyaZBElectricalMeasurement):
-    """Tuya electrical measurement with a local correction factor."""
+    """Tuya electrical measurement with a local power correction factor."""
 
     class AttributeDefs(TuyaZBElectricalMeasurement.AttributeDefs):
         """Attribute definitions."""
@@ -76,7 +79,7 @@ class CalibratedElectricalMeasurement(TuyaZBElectricalMeasurement):
         return default
 
     def _update_attribute(self, attrid, value):
-        """Scale power and current as they arrive from the plug."""
+        """Scale the active power as it arrives from the plug."""
         if attrid in _ESCALADOS and isinstance(value, int):
             fator = int(self.get(_FATOR))
             if fator != 1000:
