@@ -576,7 +576,10 @@ class TS110EOnOff(CustomCluster, OnOff):
         if now - self._last_command < _BLIND_WINDOW:
             return
         if self._blind_task is not None and not self._blind_task.done():
-            return
+            # a new power-up restarts the sequence (seen 2026-12-09: the
+            # breaker was cycled twice; the second power-up came while the
+            # first sequence was waiting 3 min for its last write)
+            self._blind_task.cancel()
         self._blind_task = asyncio.create_task(self._blind_restore())
 
     def _wanted_raw(self) -> tuple[int, int]:

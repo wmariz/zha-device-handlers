@@ -566,6 +566,24 @@ async def test_on_off_only_channel_restores_min_max_blind():
     assert all(kw.get("expect_reply") is False for _, _, kw in sent)
 
 
+async def test_new_power_up_restarts_the_blind_sequence():
+    import asyncio
+
+    device = _resolve({2: False})
+    on_off = device.endpoints[2].on_off
+    with mock.patch.object(ts110e, "_RECHECK_DELAYS", (3600,)), mock.patch.object(
+        LevelControl, "write_attributes_raw", mock.AsyncMock()
+    ):
+        on_off.handle_cluster_general_request(*_report_onoff())
+        first = on_off._blind_task
+        await asyncio.sleep(0)
+        on_off.handle_cluster_general_request(*_report_onoff())
+        second = on_off._blind_task
+        await asyncio.sleep(0)
+        assert second is not first and first.cancelled()
+        second.cancel()
+
+
 async def test_report_after_own_command_is_not_a_power_up():
     import asyncio
 
