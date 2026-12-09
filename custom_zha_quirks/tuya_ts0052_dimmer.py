@@ -177,6 +177,13 @@ class TS0052LevelControl(CustomCluster, LevelControl):
     QuirkBuilder("_TZ3000_mr2qqt8j", "TS0052")
     .replaces(TS0052LevelControl)
     .replaces(TS0052E001)
+    # on_off_transition_time is accepted but ignored by the firmware (tested
+    # 2026-12-08, also transition_time in commands): hide ZHA's default number.
+    .prevent_default_entity_creation(
+        endpoint_id=1,
+        cluster_id=LevelControl.cluster_id,
+        unique_id_suffix="on_off_transition_time",
+    )
     .number(
         "min_brightness",
         LevelControl.cluster_id,
