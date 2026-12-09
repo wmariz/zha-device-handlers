@@ -26,6 +26,7 @@ after a power-up the wanted min/max are written blind (no reply expected).
 
 import asyncio
 import itertools
+import logging
 from typing import Final
 
 from zigpy import types as t
@@ -71,6 +72,12 @@ _CURRENT_LEVEL = LevelControl.AttributeDefs.current_level.id
 _WANT_MIN = 0xEF20
 _WANT_MAX = 0xEF21
 _WANT = {_MIN_RAW: _WANT_MIN, _MAX_RAW: _WANT_MAX}
+# 2026-12-09 (user): restores OFF to watch whether the module keeps min/max on
+# its own (the 09/12 power cut came back with the stored values). Drift is
+# still detected (power-up reports and the live re-checks) and logged as a
+# WARNING "TS110E min/max drift", without writing anything.
+_RESTORE = False
+_LOGGER = logging.getLogger(__name__)
 _RESTORE_COOLDOWN = 30  # s, avoids loops if the device keeps refusing
 _RESTORE_STEP = 2  # s between the max and the min write
 # After power-up the device reports its STORED values, but a few minutes
@@ -238,6 +245,9 @@ class TS110ELevelControl(CustomCluster, LevelControl):
             drift = self._differs_from_wanted({a: self.get(a) for a in _WANT})
             if drift:
                 self.debug("min/max drifted after power-up: %s", drift)
+                if not _RESTORE:
+                    self._log_drift("re-check", drift)
+                    continue
                 await self._restore()
 
     def _differs_from_wanted(self, values: dict[int, int]) -> dict[int, int]:
@@ -249,9 +259,24 @@ class TS110ELevelControl(CustomCluster, LevelControl):
                 out[attr_id] = int(wanted)
         return out
 
+    def _log_drift(self, when: str, drift: dict[int, int]) -> None:
+        """Log (WARNING) values that differ from the wanted ones."""
+        _LOGGER.warning(
+            "TS110E min/max drift (%s) on %s ep%s: device %s, wanted %s",
+            when,
+            self.endpoint.device.ieee,
+            self.endpoint.endpoint_id,
+            {f"0x{a:04X}": self.get(a) for a in drift},
+            {f"0x{a:04X}": w for a, w in drift.items()},
+        )
+
     def _schedule_restore(self, values: dict[int, int]) -> None:
         """Write the wanted values back if the device reported others."""
-        if not self._differs_from_wanted(values):
+        drift = self._differs_from_wanted(values)
+        if not drift:
+            return
+        if not _RESTORE:
+            self._log_drift("report", drift)
             return
         now = asyncio.get_running_loop().time()
         if now - self._last_restore < _RESTORE_COOLDOWN or (
@@ -572,6 +597,8 @@ class TS110EOnOff(CustomCluster, OnOff):
             return
         if LevelControl.cluster_id in self.endpoint.in_clusters:
             return  # the level cluster restores on its own reports
+        if not _RESTORE:
+            return
         now = asyncio.get_running_loop().time()
         if now - self._last_command < _BLIND_WINDOW:
             return

@@ -19,6 +19,12 @@ MIN_PCT = 0xEF10
 MAX_PCT = 0xEF11
 
 
+@pytest.fixture(autouse=True)
+def _restore_on(monkeypatch):
+    """Most tests cover the restore logic, so run them with it enabled."""
+    monkeypatch.setattr(ts110e, "_RESTORE", True)
+
+
 def _raw_device():
     """Unquirked TS110E as zigpy sees it (2 endpoints with OnOff + Level)."""
     import zigpy.device
@@ -621,3 +627,28 @@ def _report_generic(values):
         ]
     )
     return hdr, args
+
+
+async def test_restore_off_only_logs_drift(level, monkeypatch, caplog):
+    import asyncio
+
+    monkeypatch.setattr(ts110e, "_RESTORE", False)
+    level._update_attribute(0xEF20, 250)
+    level._update_attribute(0xEF21, 500)
+    write_mock = mock.AsyncMock()
+    with mock.patch.object(level, "_write_attributes", write_mock):
+        level.handle_cluster_general_request(*_report({MIN_RAW: 515, MAX_RAW: 767}))
+        await asyncio.sleep(0)
+    write_mock.assert_not_awaited()
+    assert level._restore_task is None
+    assert "TS110E min/max drift (report)" in caplog.text
+    if level._recheck_task is not None:
+        level._recheck_task.cancel()
+
+
+async def test_restore_off_no_blind_writes(monkeypatch):
+    monkeypatch.setattr(ts110e, "_RESTORE", False)
+    device = _resolve({2: False})
+    on_off = device.endpoints[2].on_off
+    on_off.handle_cluster_general_request(*_report_onoff())
+    assert on_off._blind_task is None
