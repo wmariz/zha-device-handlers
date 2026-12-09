@@ -485,3 +485,121 @@ async def test_slow_answer_holds_the_lock_only_briefly(level):
         await asyncio.gather(on_off.off(), on_off.on())
     assert len(starts) == 2
     assert starts[1] - starts[0] < 0.3
+
+
+# --- "Dimerização" switch (2026-12-08) ---------------------------------------
+
+
+def _resolve(dimming: dict[int, bool] | None = None, wanted=None):
+    """Resolve a raw TS110E whose device store holds the given choices."""
+    import zigpy.store
+    from zha.quirks import DEVICE_REGISTRY
+
+    raw = _raw_device()
+    stores = zigpy.store.DeviceStores()
+    raw._application.device_stores = stores
+    raw._store = stores[raw.ieee]
+    ns = raw.store.namespace(ts110e._STORE_NS)
+    for ep, on in (dimming or {}).items():
+        ns.set(f"dimming_ep{ep}", on)
+    for ep, pair in (wanted or {}).items():
+        ns.set(f"wanted_ep{ep}", pair)
+    return DEVICE_REGISTRY.resolve(raw)
+
+
+def test_default_layout_is_dimmable_on_both_channels():
+    device = _resolve()
+    for ep in (1, 2):
+        assert isinstance(device.endpoints[ep].level, ts110e.TS110ELevelControl)
+        assert isinstance(device.endpoints[ep].on_off, ts110e.TS110EOnOff)
+
+
+def test_stored_choice_removes_level_cluster_of_that_channel():
+    device = _resolve({2: False})
+    assert isinstance(device.endpoints[1].level, ts110e.TS110ELevelControl)
+    assert LevelControl.cluster_id not in device.endpoints[2].in_clusters
+    assert isinstance(device.endpoints[2].on_off, ts110e.TS110EOnOff)
+
+
+async def test_dimming_switch_reads_and_writes_the_store():
+    device = _resolve()
+    on_off = device.endpoints[2].on_off
+    level = device.endpoints[2].level
+    level._update_attribute(0xEF20, 950)
+    level._update_attribute(0xEF21, 1000)
+
+    success, _ = await on_off.read_attributes(["dimming"])
+    assert success["dimming"] is True or success["dimming"] == 1
+
+    result = await on_off.write_attributes({"dimming": 0})
+    assert result[0][0].status == foundation.Status.SUCCESS
+    ns = device.store.namespace(ts110e._STORE_NS)
+    assert ns.get("dimming_ep2") is False
+    assert ns.get("wanted_ep2") == [950, 1000]
+    assert on_off.get(ts110e._DIMMING) == 0
+    # channel 1 untouched
+    assert ns.get("dimming_ep1", True) is True
+
+
+async def test_on_off_only_channel_restores_min_max_blind():
+    import asyncio
+
+    device = _resolve({2: False}, wanted={2: [950, 1000]})
+    on_off = device.endpoints[2].on_off
+    sent = []
+
+    async def fake_raw(self, attributes, manufacturer_code=None, **kwargs):
+        sent.append((attributes[0].attrid, int(attributes[0].value.value), kwargs))
+
+    with (
+        mock.patch.object(LevelControl, "write_attributes_raw", fake_raw),
+        mock.patch.object(ts110e, "_RECHECK_DELAYS", (0,)),
+        mock.patch.object(ts110e, "_RESTORE_STEP", 0),
+    ):
+        on_off.handle_cluster_general_request(*_report_onoff())
+        await asyncio.sleep(0)
+        await on_off._blind_task
+
+    assert [(a, v) for a, v, _ in sent] == [
+        (MAX_RAW, 1000), (MIN_RAW, 950), (MAX_RAW, 1000), (MIN_RAW, 950),
+    ]
+    assert all(kw.get("expect_reply") is False for _, _, kw in sent)
+
+
+async def test_report_after_own_command_is_not_a_power_up():
+    import asyncio
+
+    device = _resolve({2: False})
+    on_off = device.endpoints[2].on_off
+    on_off._last_command = asyncio.get_running_loop().time()
+    on_off.handle_cluster_general_request(*_report_onoff())
+    assert on_off._blind_task is None
+
+
+async def test_dimmable_channel_does_not_restore_blind():
+    device = _resolve()
+    on_off = device.endpoints[1].on_off
+    on_off.handle_cluster_general_request(*_report_onoff())
+    assert on_off._blind_task is None
+
+
+def _report_onoff():
+    """Unsolicited OnOff report, as after a power-up."""
+    import zigpy.types as t
+
+    return _report_generic({OnOff.AttributeDefs.on_off.id: t.Bool(True)})
+
+
+def _report_generic(values):
+    hdr = foundation.ZCLHeader.general(
+        tsn=1, command_id=foundation.GeneralCommand.Report_Attributes
+    )
+    args = foundation.GENERAL_COMMANDS[
+        foundation.GeneralCommand.Report_Attributes
+    ].schema(
+        attribute_reports=[
+            foundation.Attribute(a, foundation.TypeValue(type(v), v))
+            for a, v in values.items()
+        ]
+    )
+    return hdr, args

@@ -12,9 +12,20 @@ min..max (and back for reports). zigbee2mqtt ("TS110E_2gang_2") also exposes, pe
 All four were reported by both endpoints after pairing (FC02 = 0,
 FC03 = 11, FC04 = 1000, 8002 = 2). Min/max are exposed as virtual
 attributes in % (1-100).
+
+Per-channel "Dimerização" config switch (2026-12-08): with it OFF the
+channel is exposed as an on/off-only light (the LevelControl cluster is
+removed from that endpoint, so ZHA, Alexa and Google show no slider). The
+choice lives in the zigpy device store, which zigpy loads BEFORE quirks are
+applied, so four quirk variants with filters pick the right layout when ZHA
+starts. A change only takes effect after ZHA is reloaded (an HA automation
+does that). Without the LevelControl cluster the quirk can no longer read
+FC03/FC04 (zigpy drops frames of unknown clusters, replies included), so
+after a power-up the wanted min/max are written blind (no reply expected).
 """
 
 import asyncio
+import itertools
 from typing import Final
 
 from zigpy import types as t
@@ -67,6 +78,41 @@ _RESTORE_STEP = 2  # s between the max and the min write
 # 767/767 (no report; seen 2026-11-05 on the Box). Re-check live after these
 # delays (s, cumulative 30 s / 2 min / 5 min) and restore if needed.
 _RECHECK_DELAYS = (30, 90, 180)
+
+
+_STORE_NS = "arthouse_ts110e"
+_DIMMING = 0xEF30  # virtual Bool on OnOff: channel dimmable (default True)
+_BLIND_WINDOW = 10  # s after our own command in which a report is expected
+_DEFAULT_WANTED = (950, 1000)  # raw min/max for a channel that never had any
+
+
+def _ns(device):
+    """The quirk's namespace in the zigpy device store (None if unavailable)."""
+    try:
+        return device.store.namespace(_STORE_NS)
+    except Exception:  # noqa: BLE001 - mocked/closed store
+        return None
+
+
+def _dimming(device, ep_id: int) -> bool:
+    """True if the channel should be exposed as a dimmable light."""
+    ns = _ns(device)
+    if ns is None:
+        return True
+    value = ns.get(f"dimming_ep{ep_id}", True)
+    return value if isinstance(value, bool) else True
+
+
+def _store_wanted(device, ep_id: int, attr_id: int, raw: int) -> None:
+    """Mirror a wanted min/max (raw) into the device store."""
+    ns = _ns(device)
+    if ns is None:
+        return
+    key = f"wanted_ep{ep_id}"
+    current = ns.get(key)
+    pair = list(current) if isinstance(current, list) and len(current) == 2 else [None, None]
+    pair[0 if attr_id == _MIN_RAW else 1] = int(raw)
+    ns.set(key, pair)
 
 
 _RETRY_DELAY = 0.5  # s before the single retry of a failed request
@@ -385,6 +431,12 @@ class TS110ELevelControl(CustomCluster, LevelControl):
                 if attr_id not in failed:
                     # remember what the user wants, to restore after a power loss
                     self._update_attribute(_WANT[attr_id], int(real[attr_id]))
+                    _store_wanted(
+                        self.endpoint.device,
+                        self.endpoint.endpoint_id,
+                        attr_id,
+                        int(real[attr_id]),
+                    )
             await self._read_live(written)
         return result
 
@@ -449,13 +501,117 @@ class TS110EOnOff(CustomCluster, OnOff):
         """Attribute definitions."""
 
         power_on_behavior: Final = ZCLAttributeDef(id=0x8002, type=PowerOnState)
+        dimming: Final = ZCLAttributeDef(id=_DIMMING, type=t.Bool)
+
+    _last_command = -1e9
+    _blind_task = None
 
     async def request(self, *args, **kwargs):
         """Serialize and retry requests (see _serialized_request)."""
         return await _serialized_request(self, super().request, *args, **kwargs)
 
+    # --- "Dimerização" switch -------------------------------------------
+
+    def _dimming_value(self) -> bool:
+        return _dimming(self.endpoint.device, self.endpoint.endpoint_id)
+
+    async def write_attributes(self, attributes, manufacturer=None, **kwargs):
+        """Keep the virtual dimming flag in the device store, not the device."""
+        rest, records = {}, []
+        for key, value in attributes.items():
+            if self.find_attribute(key).id != _DIMMING:
+                rest[key] = value
+                continue
+            on = bool(value)
+            device = self.endpoint.device
+            ep_id = self.endpoint.endpoint_id
+            ns = _ns(device)
+            if ns is None:
+                records.append(
+                    foundation.WriteAttributesStatusRecord(
+                        foundation.Status.FAILURE, _DIMMING
+                    )
+                )
+                continue
+            if not on:
+                # keep the min/max the level cluster knows, for blind restores
+                level = self.endpoint.in_clusters.get(LevelControl.cluster_id)
+                if level is not None:
+                    for attr_id, want_id in _WANT.items():
+                        raw = level.get(want_id)
+                        if raw is None:
+                            raw = level.get(attr_id)
+                        if raw is not None:
+                            _store_wanted(device, ep_id, attr_id, int(raw))
+            ns.set(f"dimming_ep{ep_id}", on)
+            self._update_attribute(_DIMMING, t.Bool(on))
+            records.append(
+                foundation.WriteAttributesStatusRecord(foundation.Status.SUCCESS)
+            )
+        if rest:
+            result = await super().write_attributes(rest, manufacturer, **kwargs)
+            if result and isinstance(result[0], list):
+                records.extend(
+                    r for r in result[0] if r.status != foundation.Status.SUCCESS
+                )
+        if not records or all(r.status == foundation.Status.SUCCESS for r in records):
+            return [[foundation.WriteAttributesStatusRecord(foundation.Status.SUCCESS)]]
+        return [[r for r in records if r.status != foundation.Status.SUCCESS]]
+
+    # --- blind min/max restore for an on/off-only channel --------------------
+
+    def handle_cluster_general_request(self, hdr, args, *, dst_addressing=None):
+        """Restore min/max blind after a power-up when the channel is on/off only.
+
+        A report that does not follow one of our own commands is taken as a
+        power-up (or a press of a wall switch wired to the module, which
+        only costs a few extra frames).
+        """
+        super().handle_cluster_general_request(hdr, args, dst_addressing=dst_addressing)
+        if hdr.command_id != foundation.GeneralCommand.Report_Attributes:
+            return
+        if LevelControl.cluster_id in self.endpoint.in_clusters:
+            return  # the level cluster restores on its own reports
+        now = asyncio.get_running_loop().time()
+        if now - self._last_command < _BLIND_WINDOW:
+            return
+        if self._blind_task is not None and not self._blind_task.done():
+            return
+        self._blind_task = asyncio.create_task(self._blind_restore())
+
+    def _wanted_raw(self) -> tuple[int, int]:
+        ns = _ns(self.endpoint.device)
+        pair = ns.get(f"wanted_ep{self.endpoint.endpoint_id}") if ns else None
+        lo, hi = _DEFAULT_WANTED
+        if isinstance(pair, list) and len(pair) == 2:
+            lo = int(pair[0]) if pair[0] is not None else lo
+            hi = int(pair[1]) if pair[1] is not None else hi
+        return lo, hi
+
+    async def _blind_restore(self) -> None:
+        """Write max then min to the absent level cluster, without replies.
+
+        Repeated after the same delays as the level cluster's re-check: the
+        firmware silently re-calibrates a channel minutes after power-up.
+        """
+        lo, hi = self._wanted_raw()
+        sender = LevelControl(self.endpoint, is_server=True)  # not registered
+        zcl_type = ZCLAttributeDef(id=_MIN_RAW, type=t.uint16_t).zcl_type
+        for delay in (0, *_RECHECK_DELAYS):
+            await asyncio.sleep(delay)
+            for attr_id, raw in ((_MAX_RAW, hi), (_MIN_RAW, lo)):
+                attr = foundation.Attribute(attr_id, foundation.TypeValue())
+                attr.value.type = zcl_type
+                attr.value.value = t.uint16_t(raw)
+                try:
+                    await sender.write_attributes_raw([attr], expect_reply=False)
+                except Exception as exc:  # noqa: BLE001 - radio/timeout
+                    self.debug("blind write of 0x%04X failed: %r", attr_id, exc)
+                await asyncio.sleep(_RESTORE_STEP)
+
     async def command(self, command_id, *args, **kwargs):
         """Remember the on/off state this quirk commanded."""
+        self._last_command = asyncio.get_running_loop().time()
         result = await super().command(command_id, *args, **kwargs)
         cmd = int(command_id)
         if cmd in (_OFF, _ON) and _succeeded(result):
@@ -475,6 +631,11 @@ class TS110EOnOff(CustomCluster, OnOff):
         """
         cached, real = {}, []
         for attr in attributes:
+            if self.find_attribute(attr).id == _DIMMING:
+                value = t.Bool(self._dimming_value())
+                self._update_attribute(_DIMMING, value)
+                cached[attr] = value
+                continue
             if self.find_attribute(attr).id == _ON_OFF and self.get(_ON_OFF) is not None:
                 cached[attr] = self.get(_ON_OFF)
             else:
@@ -500,48 +661,71 @@ def _succeeded(result) -> bool:
     return status in (None, foundation.Status.SUCCESS)
 
 
-builder = QuirkBuilder("_TZ3210_3mpwqzuu", "TS110E")
-for _ep in (1, 2):
-    builder = (
-        builder.replaces(TS110ELevelControl, endpoint_id=_ep)
-        .replaces(TS110EOnOff, endpoint_id=_ep)
-        .number(
-            "min_brightness",
-            LevelControl.cluster_id,
+def _layout_filter(layout: dict[int, bool]):
+    """Quirk filter: match devices whose stored dimming choice is `layout`."""
+
+    def _filter(device) -> bool:
+        return all(_dimming(device, ep) == dim for ep, dim in layout.items())
+
+    return _filter
+
+
+for _dims in itertools.product((True, False), repeat=2):
+    _layout = dict(zip((1, 2), _dims))
+    builder = QuirkBuilder("_TZ3210_3mpwqzuu", "TS110E").filter(_layout_filter(_layout))
+    for _ep, _dimmable in _layout.items():
+        builder = builder.replaces(TS110EOnOff, endpoint_id=_ep).switch(
+            "dimming",
+            OnOff.cluster_id,
             endpoint_id=_ep,
-            min_value=1,
-            max_value=100,
-            step=1,
-            unit="%",
-            mode="box",
-            translation_key=f"minimum_brightness_l{_ep}",
-            fallback_name=f"Brilho mínimo (canal {_ep})",
-            # virtual: read 0xFC03 at startup instead of trusting the cache
+            translation_key=f"dimming_l{_ep}",
+            fallback_name=f"Dimerização (canal {_ep})",
+            # virtual: served from the device store
             attribute_initialized_from_cache=False,
         )
-        .number(
-            "max_brightness",
-            LevelControl.cluster_id,
-            endpoint_id=_ep,
-            min_value=1,
-            max_value=100,
-            step=1,
-            unit="%",
-            mode="box",
-            translation_key=f"maximum_brightness_l{_ep}",
-            fallback_name=f"Brilho máximo (canal {_ep})",
-            # virtual: read 0xFC04 at startup instead of trusting the cache
-            attribute_initialized_from_cache=False,
-        )
-        .enum(
-            "switch_type",
-            SwitchType,
-            LevelControl.cluster_id,
-            endpoint_id=_ep,
-            translation_key=f"switch_type_l{_ep}",
-            fallback_name=f"Tipo de interruptor (canal {_ep})",
-        )
-        .enum(
+        if not _dimmable:
+            builder = builder.removes(LevelControl.cluster_id, endpoint_id=_ep)
+        else:
+            builder = (
+                builder.replaces(TS110ELevelControl, endpoint_id=_ep)
+                .number(
+                    "min_brightness",
+                    LevelControl.cluster_id,
+                    endpoint_id=_ep,
+                    min_value=1,
+                    max_value=100,
+                    step=1,
+                    unit="%",
+                    mode="box",
+                    translation_key=f"minimum_brightness_l{_ep}",
+                    fallback_name=f"Brilho mínimo (canal {_ep})",
+                    # virtual: read 0xFC03 at startup instead of trusting the cache
+                    attribute_initialized_from_cache=False,
+                )
+                .number(
+                    "max_brightness",
+                    LevelControl.cluster_id,
+                    endpoint_id=_ep,
+                    min_value=1,
+                    max_value=100,
+                    step=1,
+                    unit="%",
+                    mode="box",
+                    translation_key=f"maximum_brightness_l{_ep}",
+                    fallback_name=f"Brilho máximo (canal {_ep})",
+                    # virtual: read 0xFC04 at startup instead of trusting the cache
+                    attribute_initialized_from_cache=False,
+                )
+                .enum(
+                    "switch_type",
+                    SwitchType,
+                    LevelControl.cluster_id,
+                    endpoint_id=_ep,
+                    translation_key=f"switch_type_l{_ep}",
+                    fallback_name=f"Tipo de interruptor (canal {_ep})",
+                )
+            )
+        builder = builder.enum(
             "power_on_behavior",
             PowerOnState,
             OnOff.cluster_id,
@@ -549,5 +733,4 @@ for _ep in (1, 2):
             translation_key=f"power_on_behavior_l{_ep}",
             fallback_name=f"Ao ligar a energia (canal {_ep})",
         )
-    )
-builder.add_to_registry()
+    builder.add_to_registry()
