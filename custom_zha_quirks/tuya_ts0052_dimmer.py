@@ -13,6 +13,14 @@ Probed on this device (2026-10-11):
         -> writable and persistent, so they are used for min/max brightness
     (OnOff 0x8002 mirrors D010; FC02-FC04 unsupported; neither is exposed)
 min_level/max_level are exposed as virtual attributes in % (1-100).
+
+Scaling (Arthouse, 2026-12-08): the device stores min/max but does not spread
+the level over that range. Like the other Arthouse dimmer quirks, HA level
+1-254 is mapped onto [min_level, max_level] for move-to-level commands, and
+current_level reported by the device is mapped back, so 1 % in HA = minimum
+and 100 % = maximum. Measured on 4 PAR20 LED (Externa): max 40 %, min 1 %.
+Transition: the firmware ignores transition_time and on_off_transition_time
+(fixed short fade on off only).
 """
 
 from typing import Final
@@ -66,6 +74,13 @@ def _pct_to_level(pct: int) -> int:
     return max(1, min(254, round(int(pct) * 254 / 100)))
 
 
+_CURRENT_LEVEL = LevelControl.AttributeDefs.current_level.id
+_LEVEL_CMDS = {
+    LevelControl.ServerCommandDefs.move_to_level.id,
+    LevelControl.ServerCommandDefs.move_to_level_with_on_off.id,
+}
+
+
 class TS0052LevelControl(CustomCluster, LevelControl):
     """LevelControl exposing the writable min/max level in %."""
 
@@ -75,7 +90,52 @@ class TS0052LevelControl(CustomCluster, LevelControl):
         min_brightness: Final = ZCLAttributeDef(id=_VIRT_MIN, type=t.uint8_t)
         max_brightness: Final = ZCLAttributeDef(id=_VIRT_MAX, type=t.uint8_t)
 
+    def _range(self) -> tuple[int, int] | None:
+        """Device [min_level, max_level] from the cache, or None = no scaling."""
+        lo = self.get(_MIN_LEVEL)
+        hi = self.get(_MAX_LEVEL)
+        if lo is None or hi is None:
+            return None
+        lo, hi = max(1, int(lo)), min(254, int(hi))
+        if hi < lo or (lo <= 1 and hi >= 254):
+            return None
+        return lo, hi
+
+    def _to_device(self, level: int) -> int:
+        """HA level 1-254 -> device level within [min_level, max_level]."""
+        if level <= 0:
+            return 0
+        rng = self._range()
+        if rng is None:
+            return min(level, 254)
+        lo, hi = rng
+        return lo + round((min(level, 254) - 1) * (hi - lo) / 253)
+
+    def _from_device(self, level: int) -> int:
+        """Device level -> HA level 1-254 (clamped to [min_level, max_level])."""
+        if level <= 0:
+            return level
+        rng = self._range()
+        if rng is None:
+            return min(level, 254)
+        lo, hi = rng
+        if hi == lo:
+            return 254
+        level = max(lo, min(hi, level))
+        return 1 + round((level - lo) * 253 / (hi - lo))
+
+    async def command(self, command_id, *args, **kwargs):
+        """Scale the level of move-to-level commands into [min, max]."""
+        if int(command_id) in _LEVEL_CMDS:
+            if args and args[0] is not None:
+                args = (t.uint8_t(self._to_device(int(args[0]))), *args[1:])
+            elif kwargs.get("level") is not None:
+                kwargs["level"] = t.uint8_t(self._to_device(int(kwargs["level"])))
+        return await super().command(command_id, *args, **kwargs)
+
     def _update_attribute(self, attrid, value):
+        if attrid == _CURRENT_LEVEL and value is not None and int(value) <= 254:
+            value = self._from_device(int(value))
         super()._update_attribute(attrid, value)
         if attrid in _REAL and value is not None:
             super()._update_attribute(_REAL[attrid], _level_to_pct(value))
