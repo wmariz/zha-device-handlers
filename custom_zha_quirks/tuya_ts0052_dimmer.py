@@ -126,6 +126,17 @@ class TS0052LevelControl(CustomCluster, LevelControl):
 
     async def command(self, command_id, *args, **kwargs):
         """Scale the level of move-to-level commands into [min, max]."""
+        if int(command_id) == LevelControl.ServerCommandDefs.move_to_level_with_on_off.id:
+            level = args[0] if args else kwargs.get("level")
+            if level is not None and int(level) == 0:
+                # Turning off with a transition (ZHA sends move_to_level_with_on_off
+                # level 0): the firmware clamps 0 to min_level and STAYS ON (seen
+                # 2026-12-09: Externa left on at the minimum). It ignores transitions
+                # anyway, so send a plain OnOff off instead.
+                await self.endpoint.on_off.off()
+                return foundation.GENERAL_COMMANDS[
+                    foundation.GeneralCommand.Default_Response
+                ].schema(command_id=command_id, status=foundation.Status.SUCCESS)
         if int(command_id) in _LEVEL_CMDS:
             if args and args[0] is not None:
                 args = (t.uint8_t(self._to_device(int(args[0]))), *args[1:])
