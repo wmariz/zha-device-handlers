@@ -1293,6 +1293,12 @@ _c4_loz5d1w_entry = (
     QuirkBuilder(manufacturer="Control4", model="LOZ-5D1-W")
     .also_applies_to("Control4", "loz-5d1-w")
     .skip_configuration()
+    # 2026-12-09 (user): each outlet is its own HA device, so a channel can be
+    # named on its own ("Ilha", "Mesa"...) instead of "<module> <channel>".
+    # Entities on EP1/EP11 move to the child device; device-level clusters
+    # (Basic: LQI/RSSI, Identify) stay on the module.
+    .child_device("1", endpoint_id=1, fallback_name="Canal 1")
+    .child_device("11", endpoint_id=11, fallback_name="Canal 2")
     # --- EP1: real endpoint, cluster-level changes only (device_type unchanged) ---
     .replaces(C4BasicCluster, endpoint_id=1)
     .replaces(C4DimmerOnOff, endpoint_id=1)

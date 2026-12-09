@@ -362,6 +362,12 @@ class C4Outlet1OnOff(C4OutletOnOff):
 _c4_loz5s1w_entry = (
     QuirkBuilder(manufacturer="Control4", model="loz-5s1-w")
     .skip_configuration()
+    # 2026-12-09 (user): each outlet is its own HA device, so a channel can be
+    # named on its own ("Ilha", "Mesa"...) instead of "<module> <channel>".
+    # Entities on EP1/EP11 move to the child device; device-level clusters
+    # (Basic: LQI/RSSI, Identify) stay on the module.
+    .child_device("1", endpoint_id=1, fallback_name="Canal 1")
+    .child_device("11", endpoint_id=11, fallback_name="Canal 2")
     # --- EP1: real endpoint, device_type AND clusters change ---
     .replaces_endpoint(1, profile_id=zha.PROFILE_ID, device_type=0x0100)
     .replaces(C4BasicCluster, endpoint_id=1)
