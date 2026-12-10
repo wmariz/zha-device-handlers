@@ -101,6 +101,11 @@ _FIXED_MIN = 0xEF31
 _FIXED_MAX = 0xEF32
 _FIXED_RAW = (990, 1000)  # min/max written when dimming is switched off
 _READ_MIN_MAX = 0xEF33  # virtual, written by the 'Ler brilho mínimo/máximo' button
+_SWITCH_TYPE_RAW = 0xFC02  # level cluster: external (wall) switch type
+# virtual SwitchType on OnOff: switch type of a channel WITHOUT dimming (the
+# level cluster that holds 0xFC02 is gone; writes go out blind, the device's
+# answers are caught by TS110EDevice). 2026-12-10 (user).
+_SWITCH_TYPE_FIXED = 0xEF34
 _BLIND_WINDOW = 10  # s after our own command in which a report is expected
 _DEFAULT_WANTED = (950, 1000)  # raw min/max for a channel that never had any
 
@@ -509,6 +514,7 @@ class TS110EOnOff(CustomCluster, OnOff):
         fixed_min_brightness: Final = ZCLAttributeDef(id=_FIXED_MIN, type=t.uint8_t)
         fixed_max_brightness: Final = ZCLAttributeDef(id=_FIXED_MAX, type=t.uint8_t)
         read_min_max: Final = ZCLAttributeDef(id=_READ_MIN_MAX, type=t.uint8_t)
+        switch_type_fixed: Final = ZCLAttributeDef(id=_SWITCH_TYPE_FIXED, type=SwitchType)
 
     _last_command = -1e9
     _blind_task = None
@@ -539,6 +545,9 @@ class TS110EOnOff(CustomCluster, OnOff):
         rest, records = {}, []
         for key, value in attributes.items():
             attr_id = self.find_attribute(key).id
+            if attr_id == _SWITCH_TYPE_FIXED:
+                records.append(await self._write_switch_type(SwitchType(int(value))))
+                continue
             if attr_id == _READ_MIN_MAX:
                 await self.request_min_max()
                 records.append(
@@ -592,6 +601,9 @@ class TS110EOnOff(CustomCluster, OnOff):
                 pair.append(int(raw) if raw is not None else None)
             if None not in pair:
                 ns.set(f"dimmable_ep{ep_id}", pair)
+            switch_type = level.get(_SWITCH_TYPE_RAW)
+            if switch_type is not None:
+                ns.set(f"switch_type_ep{ep_id}", int(switch_type))
             lo, hi = _FIXED_RAW
             # max first: the device clamps min to the current max
             for attr_id, raw in ((_MAX_RAW, hi), (_MIN_RAW, lo)):
@@ -650,6 +662,16 @@ class TS110EOnOff(CustomCluster, OnOff):
         ns = _ns(self.endpoint.device)
         if ns is None:
             return
+        values = dict(values)
+        if _SWITCH_TYPE_RAW in values:
+            raw = int(values.pop(_SWITCH_TYPE_RAW))
+            ns.set(f"switch_type_ep{self.endpoint.endpoint_id}", raw)
+            try:
+                self._update_attribute(_SWITCH_TYPE_FIXED, SwitchType(raw))
+            except ValueError:
+                pass
+        if not values:
+            return
         key = f"reported_ep{self.endpoint.endpoint_id}"
         current = ns.get(key)
         pair = list(current) if isinstance(current, list) and len(current) == 2 else [None, None]
@@ -668,6 +690,39 @@ class TS110EOnOff(CustomCluster, OnOff):
                 {f"0x{a:04X}": w for a, w in drift.items()},
             )
 
+    async def _write_switch_type(self, value: SwitchType):
+        """Write the switch type of a channel without dimming (blind).
+
+        The device's answer (and any report) reaches level_frame, which then
+        shows what the device really holds.
+        """
+        level = self._level()
+        if level is not None:
+            result = await level.write_attributes({_SWITCH_TYPE_RAW: value})
+            ok = not result or all(
+                r.status == foundation.Status.SUCCESS for r in result[0]
+            )
+        else:
+            sender = LevelControl(self.endpoint, is_server=True)  # not registered
+            attr = foundation.Attribute(_SWITCH_TYPE_RAW, foundation.TypeValue())
+            attr.value.type = ZCLAttributeDef(id=_SWITCH_TYPE_RAW, type=SwitchType).zcl_type
+            attr.value.value = value
+            try:
+                await sender.write_attributes_raw([attr], expect_reply=False)
+                ok = True
+            except Exception as exc:  # noqa: BLE001 - radio/timeout
+                self.debug("blind write of the switch type failed: %r", exc)
+                ok = False
+        if not ok:
+            return foundation.WriteAttributesStatusRecord(
+                foundation.Status.FAILURE, _SWITCH_TYPE_FIXED
+            )
+        ns = _ns(self.endpoint.device)
+        if ns is not None:
+            ns.set(f"switch_type_ep{self.endpoint.endpoint_id}", int(value))
+        self._update_attribute(_SWITCH_TYPE_FIXED, value)
+        return foundation.WriteAttributesStatusRecord(foundation.Status.SUCCESS)
+
     async def request_min_max(self) -> None:
         """Ask the device for the channel's min/max.
 
@@ -680,7 +735,9 @@ class TS110EOnOff(CustomCluster, OnOff):
             return
         sender = LevelControl(self.endpoint, is_server=True)  # not registered
         try:
-            await sender.read_attributes_raw([_MIN_RAW, _MAX_RAW], expect_reply=False)
+            await sender.read_attributes_raw(
+                [_MIN_RAW, _MAX_RAW, _SWITCH_TYPE_RAW], expect_reply=False
+            )
         except Exception as exc:  # noqa: BLE001 - radio/timeout
             self.debug("min/max read request failed: %r", exc)
 
@@ -766,6 +823,20 @@ class TS110EOnOff(CustomCluster, OnOff):
             if attr_id == _READ_MIN_MAX:
                 cached[attr] = t.uint8_t(0)
                 continue
+            if attr_id == _SWITCH_TYPE_FIXED:
+                ns = _ns(self.endpoint.device)
+                raw = ns.get(f"switch_type_ep{self.endpoint.endpoint_id}") if ns else None
+                if raw is None:
+                    # unknown yet: ask the device; the answer fills it in
+                    asyncio.ensure_future(self.request_min_max())
+                    continue
+                try:
+                    value = SwitchType(int(raw))
+                except ValueError:
+                    continue
+                self._update_attribute(_SWITCH_TYPE_FIXED, value)
+                cached[attr] = value
+                continue
             if attr_id == _ON_OFF and self.get(_ON_OFF) is not None:
                 cached[attr] = self.get(_ON_OFF)
             else:
@@ -813,13 +884,14 @@ class TS110EDevice(CustomZigpyDevice):
         values = {}
         if hdr.command_id == foundation.GeneralCommand.Report_Attributes:
             for rec in args.attribute_reports:
-                if rec.attrid in (_MIN_RAW, _MAX_RAW):
+                if rec.attrid in (_MIN_RAW, _MAX_RAW, _SWITCH_TYPE_RAW):
                     values[rec.attrid] = int(rec.value.value)
         elif hdr.command_id == foundation.GeneralCommand.Read_Attributes_rsp:
             for rec in args.status_records:
                 if rec.status == foundation.Status.SUCCESS and rec.attrid in (
                     _MIN_RAW,
                     _MAX_RAW,
+                    _SWITCH_TYPE_RAW,
                 ):
                     values[rec.attrid] = int(rec.value.value)
         if values:
@@ -911,6 +983,15 @@ for _dims in itertools.product((True, False), repeat=2):
                     entity_type=EntityType.DIAGNOSTIC,
                     translation_key=f"fixed_maximum_brightness_l{_ep}",
                     fallback_name=f"Brilho máximo (canal {_ep})",
+                    attribute_initialized_from_cache=False,
+                )
+                .enum(
+                    "switch_type_fixed",
+                    SwitchType,
+                    OnOff.cluster_id,
+                    endpoint_id=_ep,
+                    translation_key=f"switch_type_l{_ep}",
+                    fallback_name=f"Tipo de interruptor (canal {_ep})",
                     attribute_initialized_from_cache=False,
                 )
             )

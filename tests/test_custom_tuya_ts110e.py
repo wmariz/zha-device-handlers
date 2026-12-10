@@ -665,7 +665,7 @@ async def test_read_button_without_dimming_sends_blind_read():
     with mock.patch.object(LevelControl, "read_attributes_raw", mock.AsyncMock()) as rd:
         await on_off.write_attributes({"read_min_max": 1})
     rd.assert_awaited_once()
-    assert list(rd.await_args.args[0]) == [MIN_RAW, MAX_RAW]
+    assert list(rd.await_args.args[0]) == [MIN_RAW, MAX_RAW, 0xFC02]
     assert rd.await_args.kwargs.get("expect_reply") is False
 
 
@@ -676,6 +676,52 @@ async def test_read_button_with_dimming_reads_live():
     with mock.patch.object(level, "_read_live", mock.AsyncMock()) as live:
         await on_off.write_attributes({"read_min_max": 1})
     live.assert_awaited_once_with([MIN_RAW, MAX_RAW])
+
+
+async def test_switch_type_without_dimming_written_blind():
+    device = _resolve({2: False})
+    on_off = device.endpoints[2].on_off
+    sent = []
+
+    async def fake_raw(self, attributes, manufacturer_code=None, **kwargs):
+        sent.append((attributes[0].attrid, int(attributes[0].value.value), kwargs))
+
+    with mock.patch.object(LevelControl, "write_attributes_raw", fake_raw):
+        result = await on_off.write_attributes({"switch_type_fixed": ts110e.SwitchType.Toggle})
+    assert result[0][0].status == foundation.Status.SUCCESS
+    assert [(a, v) for a, v, _ in sent] == [(0xFC02, 1)]
+    assert sent[0][2].get("expect_reply") is False
+    ns = device.store.namespace(ts110e._STORE_NS)
+    assert ns.get("switch_type_ep2") == 1
+    success, _ = await on_off.read_attributes(["switch_type_fixed"])
+    assert success["switch_type_fixed"] == ts110e.SwitchType.Toggle
+
+
+def test_switch_type_answer_of_channel_without_dimming_is_caught():
+    device = _resolve({2: False}, wanted={2: [990, 1000]})
+    on_off = device.endpoints[2].on_off
+    with mock.patch.object(ts110e.CustomZigpyDevice, "packet_received"):
+        device.packet_received(
+            _level_packet(2, foundation.GeneralCommand.Read_Attributes_rsp, {0xFC02: 2, MIN_RAW: 990, MAX_RAW: 1000})
+        )
+    assert on_off.get(ts110e._SWITCH_TYPE_FIXED) == ts110e.SwitchType.State
+    assert device.store.namespace(ts110e._STORE_NS).get("switch_type_ep2") == 2
+
+
+async def test_dimming_off_keeps_switch_type():
+    device = _resolve()
+    on_off = device.endpoints[2].on_off
+    level = device.endpoints[2].level
+    level._update_attribute(0xFC02, ts110e.SwitchType.Toggle)
+    level._update_attribute(0xEF20, 950)
+    level._update_attribute(0xEF21, 1000)
+    read, write = _device({MIN_RAW: 950, MAX_RAW: 1000})
+    with (
+        mock.patch.object(level, "_read_attributes", mock.AsyncMock(side_effect=read)),
+        mock.patch.object(level, "_write_attributes", mock.AsyncMock(side_effect=write)),
+    ):
+        await on_off.write_attributes({"dimming": 0})
+    assert device.store.namespace(ts110e._STORE_NS).get("switch_type_ep2") == 1
 
 
 def test_lock_hold_is_200_ms():
