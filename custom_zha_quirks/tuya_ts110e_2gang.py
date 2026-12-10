@@ -30,6 +30,7 @@ queue hold 200 ms; no live re-reads after power-up (spontaneous reports only).
 """
 
 import asyncio
+import contextvars
 import itertools
 import logging
 from typing import Final
@@ -189,6 +190,48 @@ _SERIALIZE = True  # see _serialized_request (back on 2026-11-22: no-queue test 
 _LOCK_HOLD = 0.2
 
 
+# True inside a command block of this quirk (see _in_sequence)
+_IN_SEQ: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "ts110e_in_sequence", default=False
+)
+
+
+_SEQ_HOLD = 0.5  # s, longest one command block may hold the next command back
+
+
+async def _in_sequence(device, func):
+    """Run one light command (e.g. level + on()) as a block, in arrival order.
+
+    2026-12-10 burst test: a turn-on is two requests (level, then on()); the
+    on() only queued after the level was answered, so commands that arrived
+    later got in between (level 40, off, ON: the light ended ON although the
+    last command was off). This per-device FIFO lock keeps each command's
+    requests together. Like the request queue, a block holds the next
+    command back for at most _SEQ_HOLD (two normal answers take ~0.1 s), so
+    a lost answer (5-7 s until the stack resends) does not stall the light.
+    Nested calls (on()/off() sent by the level cluster inside its own block)
+    run directly.
+    """
+    if _IN_SEQ.get():
+        return await func()
+    lock = getattr(device, "_ts110e_sequence_lock", None)
+    if lock is None:
+        lock = asyncio.Lock()
+        device._ts110e_sequence_lock = lock
+
+    async def block():
+        _IN_SEQ.set(True)  # the task runs in its own copy of the context
+        return await func()
+
+    await lock.acquire()
+    try:
+        task = asyncio.ensure_future(block())
+        await asyncio.wait({task}, timeout=_SEQ_HOLD)
+    finally:
+        lock.release()
+    return await task
+
+
 async def _send_with_retry(cluster, send, *args, **kwargs):
     try:
         return await send(*args, **kwargs)
@@ -311,6 +354,11 @@ class TS110ELevelControl(CustomCluster, LevelControl):
         Interruptor Banheiro automation at 100 % failed, 99 % and a plain
         turn_on worked). 253 is 99.6 %, indistinguishable in practice.
         """
+        return await _in_sequence(
+            self.endpoint.device, lambda: self._command(command_id, *args, **kwargs)
+        )
+
+    async def _command(self, command_id, *args, **kwargs):
         if int(command_id) in _LEVEL_CMDS:
             if args and args[0] is not None:
                 if int(args[0]) > 0:
@@ -791,7 +839,10 @@ class TS110EOnOff(CustomCluster, OnOff):
     async def command(self, command_id, *args, **kwargs):
         """Remember the on/off state this quirk commanded."""
         self._last_command = asyncio.get_running_loop().time()
-        result = await super().command(command_id, *args, **kwargs)
+        send = super().command
+        result = await _in_sequence(
+            self.endpoint.device, lambda: send(command_id, *args, **kwargs)
+        )
         cmd = int(command_id)
         if cmd in (_OFF, _ON) and _succeeded(result):
             self._update_attribute(_ON_OFF, t.Bool(cmd == _ON))

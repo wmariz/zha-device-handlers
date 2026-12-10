@@ -493,6 +493,7 @@ async def test_slow_answer_holds_the_lock_only_briefly(level):
 
     with (
         mock.patch.object(ts110e, "_LOCK_HOLD", 0.05),
+        mock.patch.object(ts110e, "_SEQ_HOLD", 0.05),
         mock.patch.object(type(level).__mro__[1], "request", side_effect=first_is_slow, autospec=False),
         mock.patch.object(type(on_off).__mro__[1], "request", side_effect=first_is_slow, autospec=False),
     ):
@@ -722,6 +723,35 @@ async def test_dimming_off_keeps_switch_type():
     ):
         await on_off.write_attributes({"dimming": 0})
     assert device.store.namespace(ts110e._STORE_NS).get("switch_type_ep2") == 1
+
+
+async def test_burst_keeps_level_and_on_together_in_order(level):
+    """Turn on then off at once: level+on() go out as one block, then off()
+    (2026-12-10 burst: the light ended ON after level, off, on)."""
+    import asyncio
+
+    order = []
+
+    async def slow(tag):
+        async def _req(*a, **k):
+            await asyncio.sleep(0.01)
+            order.append((tag, a[1]))
+        return _req
+
+    with (
+        mock.patch.object(level, "request", side_effect=await slow("level")),
+        mock.patch.object(level.endpoint.on_off, "request", side_effect=await slow("onoff")),
+    ):
+        await asyncio.gather(
+            level.move_to_level_with_on_off(level=100, transition_time=0),
+            level.endpoint.on_off.off(),
+            level.move_to_level_with_on_off(level=50, transition_time=0),
+        )
+    on, off = OnOff.ServerCommandDefs.on.id, OnOff.ServerCommandDefs.off.id
+    move = LevelControl.ServerCommandDefs.move_to_level.id
+    assert order == [
+        ("level", move), ("onoff", on), ("onoff", off), ("level", move), ("onoff", on),
+    ]
 
 
 def test_lock_hold_is_200_ms():
