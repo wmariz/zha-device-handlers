@@ -315,8 +315,6 @@ class TS110ELevelControl(CustomCluster, LevelControl):
         Interruptor Banheiro automation at 100 % failed, 99 % and a plain
         turn_on worked). 253 is 99.6 %, indistinguishable in practice.
         """
-        # HA level the channel is already at (cache keeps the HA scale)
-        previous_level = self.get(_CURRENT_LEVEL)
         if int(command_id) in _LEVEL_CMDS:
             if args and args[0] is not None:
                 if int(args[0]) > 0:
@@ -336,21 +334,11 @@ class TS110ELevelControl(CustomCluster, LevelControl):
                 # A plain OnOff.on() always works, so send the level without
                 # the on/off part and then switch on.
                 #
-                # Skip the level part when the channel is already at the
-                # requested level (the usual case: presence turning the
-                # bathroom on at 100 % again). Seen 2026-11-18: with all
-                # requests serialized, one lost answer (5-7 s until the stack
-                # resends) holds every following command, so 2 frames per
-                # turn-on instead of 4 halve the chance of a long delay.
-                if (
-                    previous_level is not None
-                    and self._last_ha_level is not None
-                    # compare on the device scale (HA 253 and 254 both end
-                    # up as device 253 because of the cap)
-                    and self._to_device(int(previous_level))
-                    == self._to_device(self._last_ha_level)
-                ):
-                    return await self.endpoint.on_off.on()
+                # The level is ALWAYS sent before on() (2026-12-09). Skipping
+                # it when the cached level already matched (added 2026-11-18
+                # to save frames) turned the Box on at full brightness: the
+                # cache keeps the last HA level, but the device can lose it
+                # (power cut) and on() then restores its own level.
                 result = await super().command(_MOVE_TO_LEVEL, *args, **kwargs)
                 await self.endpoint.on_off.on()
                 return result

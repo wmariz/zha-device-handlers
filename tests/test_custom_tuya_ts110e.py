@@ -209,6 +209,24 @@ async def test_level_with_on_off_sends_plain_on(level, call_style):
     assert 253 in call.args or call.kwargs.get("level") == 253
 
 
+async def test_level_always_sent_before_on(level):
+    """Turning on at the level the cache already holds still sends the level:
+    the device can lose it (power cut) and on() would restore its own level
+    (2026-12-09: the Box lit at full brightness in Romance stage 2)."""
+    order = []
+    lvl_req = mock.AsyncMock(side_effect=lambda *a, **k: order.append("level"))
+    on_req = mock.AsyncMock(side_effect=lambda *a, **k: order.append("on"))
+    with (
+        mock.patch.object(level, "request", lvl_req),
+        mock.patch.object(level.endpoint.on_off, "request", on_req),
+    ):
+        await level.move_to_level_with_on_off(level=3, transition_time=0)
+        level._update_attribute(LevelControl.AttributeDefs.current_level.id, 0xFF)
+        await level.move_to_level_with_on_off(level=3, transition_time=0)
+
+    assert order == ["level", "on", "level", "on"]
+
+
 async def test_level_with_on_off_zero_sends_plain_off(level):
     """Level 0 (turn off) -> OnOff.off() only: the combined command darkens
     the output but leaves on_off TRUE, so ZHA's refresh showed a ghost ON."""
