@@ -641,6 +641,12 @@ class TS110EOnOff(CustomCluster, OnOff):
         because the channel has no level cluster. Drift from the wanted values
         is logged like the level cluster does ("TS110E min/max drift").
         """
+        _LOGGER.info(
+            "TS110E min/max from device on %s ep%s: %s",
+            self.endpoint.device.ieee,
+            self.endpoint.endpoint_id,
+            {f"0x{a:04X}": int(v) for a, v in values.items()},
+        )
         ns = _ns(self.endpoint.device)
         if ns is None:
             return
