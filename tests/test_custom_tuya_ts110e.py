@@ -321,30 +321,20 @@ async def test_rejected_write_is_not_remembered(level):
     assert level.get(0xEF20) is None
 
 
-async def test_silent_recalibration_after_power_up_is_undone(level):
-    """The device reports stored values at power-up, then silently drops
-    the channel to 767/767; the delayed re-check restores the wanted ones."""
+async def test_power_up_report_does_not_schedule_rereads(level):
+    """2026-12-10: only spontaneous reports; no live re-reads after them."""
     import asyncio
 
-    store = {MIN_RAW: 1000, MAX_RAW: 1000}
-    read, write = _device(store)
-    with (
-        mock.patch.object(level, "_read_attributes", mock.AsyncMock(side_effect=read)),
-        mock.patch.object(level, "_write_attributes", mock.AsyncMock(side_effect=write)),
-        mock.patch.object(ts110e, "_RECHECK_DELAYS", (0, 0)),
-        mock.patch.object(ts110e, "_RESTORE_STEP", 0),
+    read_mock = mock.AsyncMock()
+    level._update_attribute(0xEF20, 250)
+    level._update_attribute(0xEF21, 500)
+    with mock.patch.object(level, "_read_attributes", read_mock), mock.patch.object(
+        level, "_write_attributes", mock.AsyncMock()
     ):
-        await level.write_attributes({"max_brightness": 100, "min_brightness": 100})
-
-        # power-up report matches the wanted values: no immediate restore
-        level.handle_cluster_general_request(*_report({MIN_RAW: 1000, MAX_RAW: 1000}))
-        assert level._recheck_task is not None
-        # ...but the firmware then re-calibrates silently
-        store.update({MIN_RAW: 767, MAX_RAW: 767})
-        await level._recheck_task
-
-    assert store == {MIN_RAW: 1000, MAX_RAW: 1000}
-    assert level.get(MIN_PCT) == 100 and level.get(MAX_PCT) == 100
+        level.handle_cluster_general_request(*_report({MIN_RAW: 250, MAX_RAW: 500}))
+        await asyncio.sleep(0)
+    read_mock.assert_not_awaited()
+    assert not hasattr(level, "_recheck_task")
 
 
 @pytest.mark.parametrize(
@@ -546,23 +536,150 @@ def test_stored_choice_removes_level_cluster_of_that_channel():
 
 
 async def test_dimming_switch_reads_and_writes_the_store():
+    """Switching dimming OFF saves the dimmable min/max and writes 99/100 %."""
     device = _resolve()
     on_off = device.endpoints[2].on_off
     level = device.endpoints[2].level
     level._update_attribute(0xEF20, 950)
     level._update_attribute(0xEF21, 1000)
+    store = {MIN_RAW: 950, MAX_RAW: 1000}
+    read, write = _device(store)
 
     success, _ = await on_off.read_attributes(["dimming"])
     assert success["dimming"] is True or success["dimming"] == 1
 
-    result = await on_off.write_attributes({"dimming": 0})
+    with (
+        mock.patch.object(level, "_read_attributes", mock.AsyncMock(side_effect=read)),
+        mock.patch.object(level, "_write_attributes", mock.AsyncMock(side_effect=write)),
+    ):
+        result = await on_off.write_attributes({"dimming": 0})
     assert result[0][0].status == foundation.Status.SUCCESS
     ns = device.store.namespace(ts110e._STORE_NS)
     assert ns.get("dimming_ep2") is False
-    assert ns.get("wanted_ep2") == [950, 1000]
+    assert ns.get("dimmable_ep2") == [950, 1000]
+    assert ns.get("wanted_ep2") == [990, 1000]
+    assert store == {MIN_RAW: 990, MAX_RAW: 1000}
     assert on_off.get(ts110e._DIMMING) == 0
+    assert on_off.get(ts110e._FIXED_MIN) == 99 and on_off.get(ts110e._FIXED_MAX) == 100
     # channel 1 untouched
     assert ns.get("dimming_ep1", True) is True
+
+
+async def test_dimming_on_writes_saved_pair_blind():
+    device = _resolve({2: False}, wanted={2: [990, 1000]})
+    ns = device.store.namespace(ts110e._STORE_NS)
+    ns.set("dimmable_ep2", [250, 500])
+    on_off = device.endpoints[2].on_off
+    sent = []
+
+    async def fake_raw(self, attributes, manufacturer_code=None, **kwargs):
+        sent.append((attributes[0].attrid, int(attributes[0].value.value)))
+
+    with (
+        mock.patch.object(LevelControl, "write_attributes_raw", fake_raw),
+        mock.patch.object(ts110e, "_RESTORE_STEP", 0),
+    ):
+        await on_off.write_attributes({"dimming": 1})
+    assert sent == [(MAX_RAW, 500), (MIN_RAW, 250)]
+    assert ns.get("wanted_ep2") == [250, 500]
+    assert ns.get("dimming_ep2") is True
+
+
+async def test_fixed_sensors_served_from_store():
+    device = _resolve({2: False}, wanted={2: [990, 1000]})
+    on_off = device.endpoints[2].on_off
+    success, _ = await on_off.read_attributes(["fixed_min_brightness", "fixed_max_brightness"])
+    assert success["fixed_min_brightness"] == 99
+    assert success["fixed_max_brightness"] == 100
+
+
+def _level_packet(ep, command_id, records):
+    """A raw level-cluster packet from the device, as zigpy receives it."""
+    import zigpy.types as t
+
+    hdr = foundation.ZCLHeader.general(
+        tsn=7, command_id=command_id, direction=foundation.Direction.Server_to_Client
+    )
+    schema = foundation.GENERAL_COMMANDS[command_id].schema
+    if command_id == foundation.GeneralCommand.Report_Attributes:
+        args = schema(
+            attribute_reports=[
+                foundation.Attribute(a, foundation.TypeValue(0x21, t.uint16_t(v)))
+                for a, v in records.items()
+            ]
+        )
+    else:
+        args = schema(
+            status_records=[
+                foundation.ReadAttributeRecord(
+                    a, foundation.Status.SUCCESS, foundation.TypeValue(0x21, t.uint16_t(v))
+                )
+                for a, v in records.items()
+            ]
+        )
+    return t.ZigbeePacket(
+        src=t.AddrModeAddress(addr_mode=t.AddrMode.NWK, address=0x1234),
+        src_ep=ep,
+        dst=t.AddrModeAddress(addr_mode=t.AddrMode.NWK, address=0x0000),
+        dst_ep=1,
+        profile_id=0x0104,
+        cluster_id=LevelControl.cluster_id,
+        data=t.SerializableBytes(hdr.serialize() + args.serialize()),
+        lqi=200,
+        rssi=-60,
+    )
+
+
+@pytest.mark.parametrize(
+    "command_id",
+    [foundation.GeneralCommand.Report_Attributes, foundation.GeneralCommand.Read_Attributes_rsp],
+)
+def test_level_frame_of_channel_without_dimming_reaches_sensors(command_id, caplog):
+    device = _resolve({2: False}, wanted={2: [990, 1000]})
+    assert isinstance(device, ts110e.TS110EDevice)
+    on_off = device.endpoints[2].on_off
+    with mock.patch.object(ts110e.CustomZigpyDevice, "packet_received") as base:
+        device.packet_received(_level_packet(2, command_id, {MIN_RAW: 515, MAX_RAW: 767}))
+    base.assert_called_once()  # the packet still goes the normal way
+    assert on_off.get(ts110e._FIXED_MIN) == 52 and on_off.get(ts110e._FIXED_MAX) == 77
+    ns = device.store.namespace(ts110e._STORE_NS)
+    assert ns.get("reported_ep2") == [515, 767]
+    assert "TS110E min/max drift (report)" in caplog.text
+
+
+def test_level_frame_of_dimmable_channel_is_not_peeked():
+    device = _resolve({2: False})
+    level_on_off = device.endpoints[1].on_off
+    with mock.patch.object(level_on_off, "level_frame") as seen, mock.patch.object(
+        ts110e.CustomZigpyDevice, "packet_received"
+    ):
+        device.packet_received(
+            _level_packet(1, foundation.GeneralCommand.Report_Attributes, {MIN_RAW: 250})
+        )
+    seen.assert_not_called()
+
+
+async def test_read_button_without_dimming_sends_blind_read():
+    device = _resolve({2: False})
+    on_off = device.endpoints[2].on_off
+    with mock.patch.object(LevelControl, "read_attributes_raw", mock.AsyncMock()) as rd:
+        await on_off.write_attributes({"read_min_max": 1})
+    rd.assert_awaited_once()
+    assert list(rd.await_args.args[0]) == [MIN_RAW, MAX_RAW]
+    assert rd.await_args.kwargs.get("expect_reply") is False
+
+
+async def test_read_button_with_dimming_reads_live():
+    device = _resolve()
+    on_off = device.endpoints[1].on_off
+    level = device.endpoints[1].level
+    with mock.patch.object(level, "_read_live", mock.AsyncMock()) as live:
+        await on_off.write_attributes({"read_min_max": 1})
+    live.assert_awaited_once_with([MIN_RAW, MAX_RAW])
+
+
+def test_lock_hold_is_200_ms():
+    assert ts110e._LOCK_HOLD == 0.2
 
 
 async def test_on_off_only_channel_restores_min_max_blind():
@@ -577,16 +694,13 @@ async def test_on_off_only_channel_restores_min_max_blind():
 
     with (
         mock.patch.object(LevelControl, "write_attributes_raw", fake_raw),
-        mock.patch.object(ts110e, "_RECHECK_DELAYS", (0,)),
         mock.patch.object(ts110e, "_RESTORE_STEP", 0),
     ):
         on_off.handle_cluster_general_request(*_report_onoff())
         await asyncio.sleep(0)
         await on_off._blind_task
 
-    assert [(a, v) for a, v, _ in sent] == [
-        (MAX_RAW, 1000), (MIN_RAW, 950), (MAX_RAW, 1000), (MIN_RAW, 950),
-    ]
+    assert [(a, v) for a, v, _ in sent] == [(MAX_RAW, 1000), (MIN_RAW, 950)]
     assert all(kw.get("expect_reply") is False for _, _, kw in sent)
 
 
@@ -595,7 +709,7 @@ async def test_new_power_up_restarts_the_blind_sequence():
 
     device = _resolve({2: False})
     on_off = device.endpoints[2].on_off
-    with mock.patch.object(ts110e, "_RECHECK_DELAYS", (3600,)), mock.patch.object(
+    with mock.patch.object(ts110e, "_RESTORE_STEP", 3600), mock.patch.object(
         LevelControl, "write_attributes_raw", mock.AsyncMock()
     ):
         on_off.handle_cluster_general_request(*_report_onoff())
@@ -660,8 +774,6 @@ async def test_restore_off_only_logs_drift(level, monkeypatch, caplog):
     write_mock.assert_not_awaited()
     assert level._restore_task is None
     assert "TS110E min/max drift (report)" in caplog.text
-    if level._recheck_task is not None:
-        level._recheck_task.cancel()
 
 
 async def test_restore_off_no_blind_writes(monkeypatch):
