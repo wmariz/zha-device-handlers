@@ -83,7 +83,9 @@ _WANT = {_MIN_RAW: _WANT_MIN, _MAX_RAW: _WANT_MAX}
 # its own (the 09/12 power cut came back with the stored values). Drift is
 # still detected (power-up reports and the live re-checks) and logged as a
 # WARNING "TS110E min/max drift", without writing anything.
-_RESTORE = False
+# 2026-12-15 (user): restores back ON. The module lost min/max after the
+# 14-15/12 power cut (Box 58/64, Noturna 76/77), so it does not keep them.
+_RESTORE = True
 _LOGGER = logging.getLogger(__name__)
 _RESTORE_COOLDOWN = 30  # s, avoids loops if the device keeps refusing
 _RESTORE_STEP = 2  # s between the max and the min write
