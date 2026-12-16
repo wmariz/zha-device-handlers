@@ -27,6 +27,13 @@ writes back the min/max the channel had while dimmable.
 
 2026-12-10: each channel is a child device with all its entities; request
 queue hold 200 ms; no live re-reads after power-up (spontaneous reports only).
+
+2026-12-15 (user): the module also loses min/max WITHOUT a full power-up
+(short outages/spikes; no spontaneous report then). So every min/max the
+quirk READS is checked too and restored if it differs from the wanted
+values, and the quirk reads them a few seconds after each turn-off and at
+every ZHA periodic light refresh (~45-75 min). Each drift is logged as a
+WARNING "TS110E min/max drift (<report|read>)".
 """
 
 import asyncio
@@ -89,10 +96,17 @@ _RESTORE = True
 _LOGGER = logging.getLogger(__name__)
 _RESTORE_COOLDOWN = 30  # s, avoids loops if the device keeps refusing
 _RESTORE_STEP = 2  # s between the max and the min write
+# 2026-12-15 (user): live checks of min/max (see module docstring)
+_CHECKS = True
+_CHECK_AFTER_OFF = 5  # s after a successful off() before reading min/max
+_CHECK_MIN_GAP = 600  # s, a periodic refresh skips the check if one ran recently
 # 2026-12-10 (user): only the device's SPONTANEOUS min/max reports are used.
 # The live re-checks 30 s / 2 min / 5 min after a power-up (added after the
 # Box was silently re-calibrated to 767/767 on 2026-11-05) were removed, so a
 # silent re-calibration is no longer noticed.
+# 2026-12-15 (user): live checks are back in another form: a read a few
+# seconds after each off() and at each ZHA light refresh; any read that
+# differs from the wanted values is restored (see _CHECKS).
 
 
 _STORE_NS = "arthouse_ts110e"
@@ -289,7 +303,7 @@ class TS110ELevelControl(CustomCluster, LevelControl):
             if a.attrid in _WANT
         }
         if reported:
-            self._schedule_restore(reported)
+            self._schedule_restore(reported, "report")
 
     def _differs_from_wanted(self, values: dict[int, int]) -> dict[int, int]:
         """Return {real attr: wanted raw} for values that differ from wanted."""
@@ -311,18 +325,18 @@ class TS110ELevelControl(CustomCluster, LevelControl):
             {f"0x{a:04X}": w for a, w in drift.items()},
         )
 
-    def _schedule_restore(self, values: dict[int, int]) -> None:
-        """Write the wanted values back if the device reported others."""
+    def _schedule_restore(self, values: dict[int, int], when: str = "report") -> None:
+        """Write the wanted values back if the device reported/answered others."""
+        if self._restore_task is not None and not self._restore_task.done():
+            return  # our own restore is running (its read-backs land here)
         drift = self._differs_from_wanted(values)
         if not drift:
             return
+        self._log_drift(when, drift)
         if not _RESTORE:
-            self._log_drift("report", drift)
             return
         now = asyncio.get_running_loop().time()
-        if now - self._last_restore < _RESTORE_COOLDOWN or (
-            self._restore_task is not None and not self._restore_task.done()
-        ):
+        if now - self._last_restore < _RESTORE_COOLDOWN:
             return
         self._last_restore = now
         self._restore_task = asyncio.create_task(self._restore())
@@ -336,7 +350,12 @@ class TS110ELevelControl(CustomCluster, LevelControl):
         }
         if not wanted:
             return
-        self.debug("restoring min/max after the device lost them: %s", wanted)
+        _LOGGER.info(
+            "TS110E restoring min/max on %s ep%s: %s",
+            self.endpoint.device.ieee,
+            self.endpoint.endpoint_id,
+            {f"0x{a:04X}": v for a, v in wanted.items()},
+        )
         # One attribute per frame, max first, with a pause: in a single frame
         # the freshly powered device applies min before max, clamps min to
         # the old max and drops the max (seen 2026-11-05: wanted 1000/1000
@@ -503,12 +522,26 @@ class TS110ELevelControl(CustomCluster, LevelControl):
         """Read real attributes from the device, ignoring the cache.
 
         Errors (device asleep or unreachable) are swallowed: the caller then
-        falls back to whatever is in the cache.
+        falls back to whatever is in the cache. Min/max read here are checked
+        against the wanted values and restored if they differ (2026-12-15).
         """
         try:
-            await super().read_attributes(attr_ids, allow_cache=False, only_cache=False)
+            success, _ = await super().read_attributes(
+                attr_ids, allow_cache=False, only_cache=False
+            )
         except Exception as exc:  # noqa: BLE001 - any radio/timeout error
             self.debug("live read of %s failed: %r", attr_ids, exc)
+            return
+        values = {}
+        for key, value in (success or {}).items():
+            try:
+                attr_id = self.find_attribute(key).id
+            except (KeyError, ValueError):
+                continue
+            if attr_id in _WANT and value is not None:
+                values[attr_id] = int(value)
+        if values:
+            self._schedule_restore(values, "read")
 
     async def read_attributes(self, attributes, *args, **kwargs):
         """Serve the virtual % attributes by reading 0xFC03/0xFC04.
@@ -568,6 +601,9 @@ class TS110EOnOff(CustomCluster, OnOff):
 
     _last_command = -1e9
     _blind_task = None
+    _last_blind = -1e9
+    _check_task = None
+    _last_check = -1e9
 
     async def request(self, *args, **kwargs):
         """Serialize and retry requests (see _serialized_request)."""
@@ -696,7 +732,7 @@ class TS110EOnOff(CustomCluster, OnOff):
         self._update_attribute(_FIXED_MIN, t.uint8_t(_raw_to_pct(lo)))
         self._update_attribute(_FIXED_MAX, t.uint8_t(_raw_to_pct(hi)))
 
-    def level_frame(self, values: dict[int, int]) -> None:
+    def level_frame(self, values: dict[int, int], when: str = "report") -> None:
         """Min/max (raw) the device sent for this channel's absent level cluster.
 
         Called by TS110EDevice for reports and read answers that zigpy drops
@@ -731,14 +767,54 @@ class TS110EOnOff(CustomCluster, OnOff):
         self._update_fixed()
         wanted = dict(zip((_MIN_RAW, _MAX_RAW), self._wanted_raw()))
         drift = {a: wanted[a] for a, raw in values.items() if int(raw) != wanted[a]}
-        if drift:
-            _LOGGER.warning(
-                "TS110E min/max drift (report) on %s ep%s: device %s, wanted %s",
-                self.endpoint.device.ieee,
-                self.endpoint.endpoint_id,
-                {f"0x{a:04X}": int(values[a]) for a in drift},
-                {f"0x{a:04X}": w for a, w in drift.items()},
-            )
+        if not drift:
+            return
+        if self._blind_task is not None and not self._blind_task.done():
+            return  # a restore is running (its echoes land here)
+        _LOGGER.warning(
+            "TS110E min/max drift (%s) on %s ep%s: device %s, wanted %s",
+            when,
+            self.endpoint.device.ieee,
+            self.endpoint.endpoint_id,
+            {f"0x{a:04X}": int(values[a]) for a in drift},
+            {f"0x{a:04X}": w for a, w in drift.items()},
+        )
+        if not _RESTORE:
+            return
+        now = asyncio.get_running_loop().time()
+        if now - self._last_blind < _RESTORE_COOLDOWN:
+            return
+        self._last_blind = now
+        _LOGGER.info(
+            "TS110E restoring min/max on %s ep%s: %s",
+            self.endpoint.device.ieee,
+            self.endpoint.endpoint_id,
+            dict(zip(("0xFC03", "0xFC04"), self._wanted_raw())),
+        )
+        self._blind_task = asyncio.create_task(self._blind_write(*self._wanted_raw()))
+
+    # --- live min/max checks (2026-12-15) -----------------------------------
+
+    def _schedule_check(self, delay: float) -> None:
+        """Read the channel's min/max after `delay` s (restored if they drifted).
+
+        A newer request replaces a pending one, so a burst of off() commands
+        ends in a single read.
+        """
+        if not _CHECKS:
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if self._check_task is not None and not self._check_task.done():
+            self._check_task.cancel()
+        self._check_task = asyncio.ensure_future(self._check_later(delay))
+
+    async def _check_later(self, delay: float) -> None:
+        await asyncio.sleep(delay)
+        self._last_check = asyncio.get_running_loop().time()
+        await self.request_min_max()
 
     async def _write_switch_type(self, value: SwitchType):
         """Write the switch type of a channel without dimming (blind).
@@ -848,6 +924,8 @@ class TS110EOnOff(CustomCluster, OnOff):
         cmd = int(command_id)
         if cmd in (_OFF, _ON) and _succeeded(result):
             self._update_attribute(_ON_OFF, t.Bool(cmd == _ON))
+            if cmd == _OFF:
+                self._schedule_check(_CHECK_AFTER_OFF)
         elif cmd == _TOGGLE and _succeeded(result):
             self._update_attribute(_ON_OFF, t.Bool(not self.get(_ON_OFF)))
         return result
@@ -860,6 +938,9 @@ class TS110EOnOff(CustomCluster, OnOff):
         2026-11-07: lux 0, read = true). ZHA's periodic light refresh
         (45-75 min) then showed both lights ON all night. The cache holds
         what was commanded (see command()) or reported.
+
+        A read of on_off (ZHA's periodic light refresh) also schedules a live
+        check of min/max, at most once per _CHECK_MIN_GAP (2026-12-15).
         """
         cached, real = {}, []
         for attr in attributes:
@@ -890,6 +971,11 @@ class TS110EOnOff(CustomCluster, OnOff):
                 self._update_attribute(_SWITCH_TYPE_FIXED, value)
                 cached[attr] = value
                 continue
+            if attr_id == _ON_OFF:
+                now = asyncio.get_running_loop().time()
+                pending = self._check_task is not None and not self._check_task.done()
+                if not pending and now - self._last_check >= _CHECK_MIN_GAP:
+                    self._schedule_check(1)
             if attr_id == _ON_OFF and self.get(_ON_OFF) is not None:
                 cached[attr] = self.get(_ON_OFF)
             else:
@@ -935,11 +1021,13 @@ class TS110EDevice(CustomZigpyDevice):
         if not hdr.frame_control.is_general:
             return
         values = {}
+        when = "report"
         if hdr.command_id == foundation.GeneralCommand.Report_Attributes:
             for rec in args.attribute_reports:
                 if rec.attrid in (_MIN_RAW, _MAX_RAW, _SWITCH_TYPE_RAW):
                     values[rec.attrid] = int(rec.value.value)
         elif hdr.command_id == foundation.GeneralCommand.Read_Attributes_rsp:
+            when = "read"
             for rec in args.status_records:
                 if rec.status == foundation.Status.SUCCESS and rec.attrid in (
                     _MIN_RAW,
@@ -948,7 +1036,7 @@ class TS110EDevice(CustomZigpyDevice):
                 ):
                     values[rec.attrid] = int(rec.value.value)
         if values:
-            on_off.level_frame(values)
+            on_off.level_frame(values, when)
 
 
 _ON_OFF = OnOff.AttributeDefs.on_off.id

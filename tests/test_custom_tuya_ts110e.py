@@ -23,6 +23,7 @@ MAX_PCT = 0xEF11
 def _restore_on(monkeypatch):
     """Most tests cover the restore logic, so run them with it enabled."""
     monkeypatch.setattr(ts110e, "_RESTORE", True)
+    monkeypatch.setattr(ts110e, "_CHECKS", False)
 
 
 def _raw_device():
@@ -645,7 +646,8 @@ def test_level_frame_of_channel_without_dimming_reaches_sensors(command_id, capl
     assert on_off.get(ts110e._FIXED_MIN) == 52 and on_off.get(ts110e._FIXED_MAX) == 77
     ns = device.store.namespace(ts110e._STORE_NS)
     assert ns.get("reported_ep2") == [515, 767]
-    assert "TS110E min/max drift (report)" in caplog.text
+    label = "report" if command_id == foundation.GeneralCommand.Report_Attributes else "read"
+    assert f"TS110E min/max drift ({label})" in caplog.text
 
 
 def test_level_frame_of_dimmable_channel_is_not_peeked():
@@ -858,3 +860,152 @@ async def test_restore_off_no_blind_writes(monkeypatch):
     on_off = device.endpoints[2].on_off
     on_off.handle_cluster_general_request(*_report_onoff())
     assert on_off._blind_task is None
+
+
+# --- live checks (2026-12-15) -------------------------------------------------
+
+
+async def test_live_read_that_differs_restores(level, caplog):
+    """A min/max READ (not a report) that differs is restored too."""
+    store = {MIN_RAW: 250, MAX_RAW: 500}
+    read, write = _device(store)
+    write_mock = mock.AsyncMock(side_effect=write)
+    with (
+        mock.patch.object(level, "_read_attributes", mock.AsyncMock(side_effect=read)),
+        mock.patch.object(level, "_write_attributes", write_mock),
+        mock.patch.object(ts110e, "_RESTORE_STEP", 0),
+    ):
+        await level.write_attributes({"max_brightness": 50, "min_brightness": 25})
+        store.update({MIN_RAW: 580, MAX_RAW: 640})  # silent drift (14-15/12)
+        write_mock.reset_mock()
+        level._last_restore = 0.0
+        caplog.clear()
+        await level._read_live([MIN_RAW, MAX_RAW])
+        await level._restore_task
+    assert store == {MIN_RAW: 250, MAX_RAW: 500}
+    frames = [[r.attrid for r in c.args[0]] for c in write_mock.await_args_list]
+    assert frames == [[MAX_RAW], [MIN_RAW]]
+    assert caplog.text.count("TS110E min/max drift (read)") == 1  # not on read-backs
+    assert "TS110E restoring min/max" in caplog.text
+
+
+async def test_live_read_equal_to_wanted_does_nothing(level):
+    store = {MIN_RAW: 250, MAX_RAW: 500}
+    read, write = _device(store)
+    write_mock = mock.AsyncMock(side_effect=write)
+    with (
+        mock.patch.object(level, "_read_attributes", mock.AsyncMock(side_effect=read)),
+        mock.patch.object(level, "_write_attributes", write_mock),
+    ):
+        await level.write_attributes({"max_brightness": 50, "min_brightness": 25})
+        write_mock.reset_mock()
+        await level._read_live([MIN_RAW, MAX_RAW])
+    write_mock.assert_not_awaited()
+
+
+async def test_off_schedules_a_min_max_check(monkeypatch):
+    import asyncio
+
+    monkeypatch.setattr(ts110e, "_CHECKS", True)
+    monkeypatch.setattr(ts110e, "_CHECK_AFTER_OFF", 0)
+    device = _resolve()
+    on_off = device.endpoints[1].on_off
+    with (
+        mock.patch.object(OnOff, "command", mock.AsyncMock(return_value=None)),
+        mock.patch.object(on_off, "request_min_max", mock.AsyncMock()) as rq,
+    ):
+        await on_off.off()
+        await on_off._check_task
+    rq.assert_awaited_once()
+
+
+async def test_burst_of_offs_ends_in_one_check(monkeypatch):
+    import asyncio
+
+    monkeypatch.setattr(ts110e, "_CHECKS", True)
+    monkeypatch.setattr(ts110e, "_CHECK_AFTER_OFF", 0.05)
+    device = _resolve()
+    on_off = device.endpoints[1].on_off
+    with (
+        mock.patch.object(OnOff, "command", mock.AsyncMock(return_value=None)),
+        mock.patch.object(on_off, "request_min_max", mock.AsyncMock()) as rq,
+    ):
+        await on_off.off()
+        await on_off.off()
+        await on_off.off()
+        await on_off._check_task
+    rq.assert_awaited_once()
+
+
+async def test_on_does_not_schedule_a_check(monkeypatch):
+    monkeypatch.setattr(ts110e, "_CHECKS", True)
+    device = _resolve()
+    on_off = device.endpoints[1].on_off
+    with mock.patch.object(OnOff, "command", mock.AsyncMock(return_value=None)):
+        await on_off.on()
+    assert on_off._check_task is None
+
+
+async def test_periodic_refresh_checks_at_most_every_gap(monkeypatch):
+    import asyncio
+
+    monkeypatch.setattr(ts110e, "_CHECKS", True)
+    device = _resolve()
+    on_off = device.endpoints[1].on_off
+    on_off._update_attribute(OnOff.AttributeDefs.on_off.id, False)
+    with mock.patch.object(on_off, "request_min_max", mock.AsyncMock()) as rq, mock.patch.object(
+        ts110e.asyncio, "sleep", mock.AsyncMock()
+    ):
+        await on_off.read_attributes(["on_off"])
+        await on_off._check_task
+        await on_off.read_attributes(["on_off"])  # within the gap: no new check
+        assert on_off._check_task.done()
+        on_off._last_check -= ts110e._CHECK_MIN_GAP
+        await on_off.read_attributes(["on_off"])
+        await on_off._check_task
+    assert rq.await_count == 2
+
+
+async def test_read_answer_without_dimming_restores_blind(caplog):
+    import asyncio
+
+    device = _resolve({2: False}, wanted={2: [990, 1000]})
+    on_off = device.endpoints[2].on_off
+    sent = []
+
+    async def fake_raw(self, attributes, manufacturer_code=None, **kwargs):
+        sent.append((attributes[0].attrid, int(attributes[0].value.value)))
+
+    with (
+        mock.patch.object(LevelControl, "write_attributes_raw", fake_raw),
+        mock.patch.object(ts110e, "_RESTORE_STEP", 0),
+        mock.patch.object(ts110e.CustomZigpyDevice, "packet_received"),
+    ):
+        device.packet_received(
+            _level_packet(
+                2, foundation.GeneralCommand.Read_Attributes_rsp, {MIN_RAW: 760, MAX_RAW: 770}
+            )
+        )
+        await on_off._blind_task
+        # an echo while/after restoring within the cooldown does not restart it
+        task = on_off._blind_task
+        device.packet_received(
+            _level_packet(
+                2, foundation.GeneralCommand.Read_Attributes_rsp, {MIN_RAW: 760, MAX_RAW: 770}
+            )
+        )
+        assert on_off._blind_task is task
+    assert sent == [(MAX_RAW, 1000), (MIN_RAW, 990)]
+    assert "TS110E min/max drift (read)" in caplog.text
+
+
+async def test_restore_off_read_answer_only_logs(monkeypatch, caplog):
+    monkeypatch.setattr(ts110e, "_RESTORE", False)
+    device = _resolve({2: False}, wanted={2: [990, 1000]})
+    on_off = device.endpoints[2].on_off
+    with mock.patch.object(ts110e.CustomZigpyDevice, "packet_received"):
+        device.packet_received(
+            _level_packet(2, foundation.GeneralCommand.Read_Attributes_rsp, {MIN_RAW: 760})
+        )
+    assert on_off._blind_task is None
+    assert "TS110E min/max drift (read)" in caplog.text
