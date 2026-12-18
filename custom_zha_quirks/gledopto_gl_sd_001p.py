@@ -149,6 +149,19 @@ class GledoptoLevelControl(CustomCluster, LevelControl):
             if remote
             else ({}, {})
         )
+        # A read from the device returns the RAW level (zigpy stores it in the
+        # cache through _update_attribute, which maps it, but the returned dict
+        # keeps the raw value), and ZHA uses the returned value on a refresh
+        # (18/12: after a poll HA showed 203 instead of 254 with max 80 %).
+        # Return the cached (mapped) level instead; values that came from the
+        # cache are already mapped, so this never maps twice.
+        for key, value in list(success.items()):
+            try:
+                attr_id = self.find_attribute(key).id
+            except KeyError:
+                continue
+            if attr_id == _CURRENT_LEVEL and value is not None:
+                success[key] = self.get(_CURRENT_LEVEL, value)
         for attr in local:
             success[attr] = self.get(self.find_attribute(attr).id)
         return success, failure
