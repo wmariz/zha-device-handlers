@@ -257,22 +257,51 @@ _INVALID_MODELS = {"", "unknown", "unk_model", "none", "None"}
 _C4_STORE_PATH = "/config/.storage/c4_quirk_data.json"
 
 
-def _load_store() -> dict:
+def _load_json_dict(path: str, value_type: type) -> dict:
+    """Read a {str: value_type} JSON file; anything else yields {}.
+
+    Read at import time: an unreadable, badly encoded or wrongly shaped file
+    must never keep the quirks from loading.
+    """
     try:
-        with open(_C4_STORE_PATH) as f:
-            return json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
         return {}
+    except (OSError, ValueError) as exc:  # ValueError: bad JSON or bad encoding
+        _LOGGER.warning("C4: ignoring unreadable %s (%s)", path, exc)
+        return {}
+    if not isinstance(data, dict):
+        _LOGGER.warning("C4: ignoring %s: not a JSON object", path)
+        return {}
+    return {k: v for k, v in data.items() if isinstance(v, value_type)}
+
+
+def _write_json_atomic(path: str, data: dict) -> None:
+    """Write beside the file and swap, so a power cut never leaves half a file."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+    os.replace(tmp, path)
+
+
+_C4_STORE_LOCK = threading.Lock()
+
+
+def _load_store() -> dict:
+    return _load_json_dict(_C4_STORE_PATH, str)
 
 
 _C4_IEEE_MODEL_MAP: dict[str, str] = _load_store()
 
 
 def _save_store(data: dict) -> None:
-    os.makedirs(os.path.dirname(_C4_STORE_PATH), exist_ok=True)
-    _LOGGER.debug("C4: saving IEEE→model map to %s: %s", _C4_STORE_PATH, data)
-    with open(_C4_STORE_PATH, "w") as f:
-        json.dump(data, f)
+    # Runs in executor threads: serialize, and merge over the file because this
+    # module may be imported more than once.
+    with _C4_STORE_LOCK:
+        _LOGGER.debug("C4: saving IEEE→model map to %s: %s", _C4_STORE_PATH, data)
+        _write_json_atomic(_C4_STORE_PATH, {**_load_store(), **data})
 
 
 def get_model_from_ieee(key: str) -> str | None:
@@ -312,12 +341,7 @@ _C4_SEQ_SEED = 0x1000
 
 
 def _load_seq_store() -> dict:
-    try:
-        with open(_C4_SEQ_STORE_PATH) as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except (FileNotFoundError, json.JSONDecodeError):
-        return {}
+    return _load_json_dict(_C4_SEQ_STORE_PATH, int)
 
 
 # Loaded at import so the first next_c4_seq() call per device doesn't do
@@ -336,11 +360,7 @@ def _save_seq() -> None:
     with _C4_SEQ_SAVE_LOCK:
         data = _load_seq_store()
         data.update(_C4_SAVED_SEQ)
-        os.makedirs(os.path.dirname(_C4_SEQ_STORE_PATH), exist_ok=True)
-        tmp = f"{_C4_SEQ_STORE_PATH}.tmp"
-        with open(tmp, "w") as f:
-            json.dump(data, f)
-        os.replace(tmp, _C4_SEQ_STORE_PATH)
+        _write_json_atomic(_C4_SEQ_STORE_PATH, data)
 
 
 def next_c4_seq(device) -> int:

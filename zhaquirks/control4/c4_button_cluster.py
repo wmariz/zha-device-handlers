@@ -162,7 +162,7 @@ class C4ButtonCluster(EventableCluster):
         _LOGGER.debug("C4 state: %s data='%s'", namespace, data)
 
         if namespace == "c4.dmx.dim":
-            self._handle_dim_level(data)
+            self._handle_dim_mode(data)
         elif namespace == "c4.dmx.ls":
             self._handle_light_state(data)
         elif namespace == "c4.dm.t0c":
@@ -419,17 +419,14 @@ class C4ButtonCluster(EventableCluster):
         except (ValueError, IndexError) as e:
             _LOGGER.warning("C4 state: failed to parse ls: '%s' (%s)", fields, e)
 
-    def _handle_dim_level(self, data):
-        """Handle c4.dmx.dim; data[0] = 0–100 % encoded as a hex byte."""
-        try:
-            level_pct = int(data[0], 16)
-            zcl_level = round(level_pct * 254 / 100) if level_pct > 0 else 0
-            _LOGGER.debug(
-                "C4 state: dim level=%d%% → zcl=%d", level_pct, zcl_level
-            )
-            _sync_ep1_level(self.endpoint.device, zcl_level, "c4.dmx.dim")
-        except (ValueError, IndexError, TypeError):
-            _LOGGER.warning("C4: failed to parse dim level: '%s'", data)
+    def _handle_dim_mode(self, data):
+        """Handle c4.dmx.dim: the dimming MODE (02 = adaptive phase), not a level.
+
+        It is announced right after c4.dmx.ls even with the light off
+        (documentation/control4-apd120-dimmer-protocol.md), so reading it as
+        2 % turned the light on in HA. The level comes from c4.dmx.ls/c4.dm.t0c.
+        """
+        _LOGGER.debug("C4 state: dim mode = %s", data)
 
     def _handle_t0c_level(self, data):
         """Handle c4.dm.t0c; data[0] = 0-100% (0-0x64) encoded as a hex byte.

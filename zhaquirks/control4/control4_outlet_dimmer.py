@@ -709,7 +709,8 @@ _LOGGER = logging.getLogger(__name__)
 def _zcl_level_to_c4_pct(level_zcl: int) -> int:
     """Convert a ZCL Level Control value (0-254) to the C4 0-100 scale."""
     level_zcl = max(0, min(254, int(level_zcl)))
-    return round(level_zcl * 100 / 254)
+    # Any level above zero stays on: 1/254 would round to 0 % and turn it off
+    return max(1, round(level_zcl * 100 / 254)) if level_zcl else 0
 
 
 def _c4_pct_to_zcl_level(level_pct: int) -> int:
@@ -1079,6 +1080,7 @@ class C4Outlet2DimmerLevelControl(C4DimmerLevelControl):
             )
         except Exception as exc:
             _LOGGER.warning("C4 Outlet2DimmerLevel: ramp send failed: %s", exc)
+            raise  # HA must know the command did not go out
 
     async def command(
         self,

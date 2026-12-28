@@ -297,7 +297,10 @@ class C4OutletOnOff(CustomCluster, OnOff):
                 expect_reply=False,
             )
         except Exception as exc:
+            # Let it reach HA: swallowing it reported success and recorded a
+            # state the outlet never changed to.
             _LOGGER.warning("C4 OutletOnOff: c4.dm.tv send failed: %s", exc)
+            raise
 
     async def command(
         self,
