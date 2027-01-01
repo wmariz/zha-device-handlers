@@ -903,12 +903,18 @@ def _c4_sniff_model(device, inner: bytes) -> None:
                             for delay in (0, *C4_IDENTITY_RETRY_DELAYS):
                                 if delay:
                                     await asyncio.sleep(delay)
-                                if await _c4_send_controller_identity(
+                                sent = await _c4_send_controller_identity(
                                     dev,
                                     f"model_report_{mod}",
                                     zcl_seq=dev.get_sequence(),
                                     report=True,
-                                ):
+                                )
+                                # Right after the first attempt, even if it
+                                # failed: the route discovery is what helps
+                                # the next attempt get through.
+                                if not delay:
+                                    await _c4_rate_limited_mtorr(dev)
+                                if sent:
                                     _LOGGER.debug(
                                         "C4 sniffer: identity sent for %s model=%r",
                                         dev.ieee, mod,
@@ -919,7 +925,6 @@ def _c4_sniff_model(device, inner: bytes) -> None:
                                 "C4 sniffer: identity send failed for %s — %s",
                                 dev.ieee, e,
                             )
-                        await _c4_rate_limited_mtorr(dev)
                     c4_spawn(_send_handshake())
 
                 if not device.model or device.model in _INVALID_MODELS:
