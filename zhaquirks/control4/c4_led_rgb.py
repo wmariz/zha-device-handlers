@@ -125,7 +125,10 @@ from zigpy.zcl.clusters.lighting import Color
 from zigpy.zcl.foundation import BaseCommandDefs, ZCLCommandDef
 from zigpy.zcl.foundation import Status as ZCLStatus
 
-from c4_helpers import C4_CLUSTER_ID, C4_PROFILE_BUTTON, _build_c4_frame, next_c4_seq
+from c4_helpers import (
+    C4_CLUSTER_ID, C4_PROFILE_BUTTON, _build_c4_frame, c4_resend_pairing,
+    next_c4_seq,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -744,6 +747,17 @@ class C4DimmerAllLedCluster(CustomCluster):
             schema={"text": t.CharacterString},
             is_manufacturer_specific=True,
         )
+        # Pairing handshake on demand, for a dimmer/switch that went mute
+        # (endpoint 197, cluster 0xFC48, command 2, no params).
+        resend_pairing = ZCLCommandDef(
+            id=0x02,
+            schema={},
+            is_manufacturer_specific=True,
+        )
+
+    async def resend_pairing(self, **kwargs):
+        """Send the pairing handshake from HA (see c4_resend_pairing)."""
+        await c4_resend_pairing(self.endpoint.device)
 
     async def send_raw(self, text, **kwargs):
         text = str(text).strip()

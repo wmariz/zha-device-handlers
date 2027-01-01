@@ -479,7 +479,7 @@ async def _c4_send_controller_identity(
 
     if coordinator_ieee is None:
         _LOGGER.error("C4 identity (%s): cannot determine coordinator IEEE", source)
-        return
+        return False
 
     status = b"" if report else b"\x00"
     # ZCL frame control 0x08: global, server→client, default response enabled
@@ -502,8 +502,33 @@ async def _c4_send_controller_identity(
             sequence=device.get_sequence(), data=data, expect_reply=False,
         )
         _LOGGER.debug("C4 identity (%s): sent successfully", source)
+        return True
     except Exception as e:
-        _LOGGER.error("C4 identity (%s): failed — %s", source, e)
+        # repr: a TimeoutError has an empty str()
+        _LOGGER.error(
+            "C4 identity (%s) to %s: failed — %r", source, device.ieee, e
+        )
+        return False
+
+
+async def c4_resend_pairing(device) -> bool:
+    """Send the controller identity + a Many-to-One Route Request on demand.
+
+    Same handshake the quirk sends after a model announcement, for a device
+    that lost its controller and went mute (it obeys commands but sends no
+    button press and no 0r reply), so it never announces itself. Ignores the
+    network-wide MTORR rate limit on purpose: it is a manual, one-off action.
+    """
+    _LOGGER.info("C4 %s: resend_pairing requested", device.ieee)
+    identity = await _c4_send_controller_identity(
+        device, "resend_pairing", zcl_seq=device.get_sequence(), report=True,
+    )
+    mtorr = await _send_many_to_one_route_request(device.application)
+    _LOGGER.info(
+        "C4 %s: resend_pairing done (identity %s, MTORR %s)", device.ieee,
+        "sent" if identity else "FAILED", "sent" if mtorr else "FAILED",
+    )
+    return identity
 
 
 def c4_network_channel(device) -> int | None:
@@ -663,6 +688,11 @@ async def _send_many_to_one_route_request(app) -> bool:
 # Those arrive on every join/rejoin AND on periodic keep-alives from every
 # C4 device, and each MTORR is a broadcast to the whole network.
 C4_MTORR_MIN_INTERVAL = 600  # seconds
+# Waits before each new attempt when the identity sent after a model
+# announcement fails (seen on 2026-12-30, right after a power cut, while the
+# mesh was still recovering). Without it the device stays mute until its next
+# announcement.
+C4_IDENTITY_RETRY_DELAYS = (15, 60, 300)  # seconds
 # Stored on the (shared) application object, not in this module, which may
 # be imported more than once.
 _MTORR_LAST_ATTR = "_c4_last_mtorr"
@@ -870,16 +900,20 @@ def _c4_sniff_model(device, inner: bytes) -> None:
                     # model-bearing ReportAttributes from this device.
                     async def _send_handshake(dev=device, mod=model):
                         try:
-                            await _c4_send_controller_identity(
-                                dev,
-                                f"model_report_{mod}",
-                                zcl_seq=dev.get_sequence(),
-                                report=True,
-                            )
-                            _LOGGER.debug(
-                                "C4 sniffer: identity sent for %s model=%r",
-                                dev.ieee, mod,
-                            )
+                            for delay in (0, *C4_IDENTITY_RETRY_DELAYS):
+                                if delay:
+                                    await asyncio.sleep(delay)
+                                if await _c4_send_controller_identity(
+                                    dev,
+                                    f"model_report_{mod}",
+                                    zcl_seq=dev.get_sequence(),
+                                    report=True,
+                                ):
+                                    _LOGGER.debug(
+                                        "C4 sniffer: identity sent for %s model=%r",
+                                        dev.ieee, mod,
+                                    )
+                                    break
                         except Exception as e:
                             _LOGGER.warning(
                                 "C4 sniffer: identity send failed for %s — %s",

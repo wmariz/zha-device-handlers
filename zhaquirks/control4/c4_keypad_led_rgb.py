@@ -105,8 +105,7 @@ from zigpy.zcl.foundation import BaseCommandDefs, ZCLCommandDef
 
 from c4_helpers import (
     C4_CLUSTER_ID, C4_PROFILE_BUTTON, KPZ6B1_BUTTON_MAP, KPZ6B1_LED_EP_MAP,
-    _build_c4_frame, _c4_send_controller_identity,
-    _send_many_to_one_route_request, next_c4_seq,
+    _build_c4_frame, c4_resend_pairing, next_c4_seq,
 )
 from c4_led_rgb import C4_ALL_LED_CLUSTER_ID, C4LedColorCluster, sync_led_entity
 
@@ -326,20 +325,8 @@ class C4KeypadAllLedCluster(CustomCluster):
         await self._send_all(rgb_values)
 
     async def resend_pairing(self):
-        """Send the controller identity + a Many-to-One Route Request,
-        exactly what the quirk sends after a model announcement (pairing),
-        but triggered from HA. The MTORR here ignores the network-wide rate
-        limit on purpose: it is a manual, one-off action."""
-        device = self.endpoint.device
-        _LOGGER.info("C4 keypad %s: resend_pairing requested", device.ieee)
-        await _c4_send_controller_identity(
-            device, "resend_pairing", zcl_seq=device.get_sequence(), report=True,
-        )
-        sent = await _send_many_to_one_route_request(device.application)
-        _LOGGER.info(
-            "C4 keypad %s: resend_pairing done (identity sent, MTORR %s)",
-            device.ieee, "sent" if sent else "FAILED",
-        )
+        """Send the pairing handshake from HA (see c4_resend_pairing)."""
+        await c4_resend_pairing(self.endpoint.device)
 
     def handle_cluster_request(self, hdr, args, *, dst_addressing=None):
         """Log any unexpected inbound cluster requests."""
